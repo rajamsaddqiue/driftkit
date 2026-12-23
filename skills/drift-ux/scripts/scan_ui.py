@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Deterministic UI/UX hardcode, theme-token drift, and missing-state scanner."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+SKIP_DIRS = {
+    ".git",
+    "node_modules",
+    "vendor",
+    "build",
+    "dist",
+    ".dart_tool",
+    ".gradle",
+    ".idea",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "storage",
+    "cache",
+    "Pods",
+    "_audit",
+    "tests",
+    "test",
+}
+
+UI_EXTS = {".dart", ".php", ".html", ".vue", ".jsx", ".tsx", ".css", ".scss"}
+
+THEME_FILE_HINT = re.compile(r"(theme|colors?|tokens?|styles?|palette)", re.IGNORECASE)
+SCREEN_FILE_HINT = re.compile(r"(screen|page|view|blade\.php)$", re.IGNORECASE)
+
+DART_HEX_RE = re.compile(r"Color\s*\(\s*0x[0-9A-Fa-f]{8}\s*\)")
+DART_FIXED_COLOR_RE = re.compile(r"\bColors\.(?:white|black|grey|red|blue|green|orange|purple|yellow)\b")
+WEB_HEX_RE = re.compile(r"(?<![&\w])#[0-9A-Fa-f]{3,8}\b")
+PLACEHOLDER_RE = re.compile(r"(lorem ipsum|example\.com|test@test|john doe|123-456-7890|\bTODO:|\bFIXME:)", re.IGNORECASE)
+HARDCODE_CURRENCY_RE = re.compile(r"(['\"])(\\\$|\$|€|£|₹|Rs\.?\s*)\d")
+DART_ICON_BTN_RE = re.compile(r"IconButton\s*\(")
+TOOLTIP_RE = re.compile(r"(tooltip:|semanticLabel:|Semantics\()")
+
+LOADING_HINT = re.compile(r"(isLoading|CircularProgressIndicator|Shimmer|skeleton|AsyncValue\.loading|loading\s*\?)", re.IGNORECASE)
+EMPTY_HINT = re.compile(r"(isEmpty|no\s+(?:data|items|results|records|orders|products)|EmptyState|empty_state)", re.IGNORECASE)
+ERROR_HINT = re.compile(r"(hasError|errorMessage|catch\s*\(|Retry|onError|AsyncValue\.error)", re.IGNORECASE)
+
+
+def scan_repo(repo: Path) -> dict[str, Any]:
+    counts: Counter[str] = Counter()
+    hits: list[dict[str, Any]] = []
+    screen_checks: list[dict[str, Any]] = []
+    theme_files: list[str] = []
+    files_scanned = 0
+
+    for dirpath, dirnames, filenames in os.walk(repo):
+        dirnames[:] = [d for d in sorted(dirnames) if d not in SKIP_DIRS]
+        for fname in sorted(filenames):
+            fpath = Path(dirpath) / fname
+            ext = fpath.suffix.lower()
+            if ext not in UI_EXTS:
+                continue
+            if fname.endswith((".g.dart", ".freezed.dart", ".min.css")):
+                continue
+            # Only inspect blade templates for .php to avoid scanning backend controllers as UI
+            if ext == ".php" and not fname.endswith(".blade.php"):
+                continue
+
+            try:
+                if fpath.stat().st_size > 512_000:
+                    continue
+                text = fpath.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+
+            files_scanned += 1
+            f_rel = fpath.relative_to(repo).as_posix()
+            is_theme_file = bool(THEME_FILE_HINT.search(f_rel))
+            if is_theme_file:
+                theme_files.append(f_rel)
+
+            lines = text.splitlines()
+            file_counts: Counter[str] = Counter()
+
+            for i, line in enumerate(lines, start=1):
+                stripped = line.strip()
+                if stripped.startswith(("//", "/*", "*", "<!--")):
+                    continue
+
+                if ext == ".dart" and not is_theme_file:
+                    if DART_HEX_RE.search(line):
+                        counts["dart_hex_color"] += 1
+                        file_counts["dart_hex_color"] += 1
+                        if len(hits) < 500:
+                            hits.append({"type": "dart_hex_color", "file": f_rel, "line": i, "snippet": stripped[:140]})
+                    elif DART_FIXED_COLOR_RE.search(line):
+                        counts["dart_fixed_color"] += 1
+                        file_counts["dart_fixed_color"] += 1
+                        if len(hits) < 500:
+                            hits.append({"type": "dart_fixed_color", "file": f_rel, "line": i, "snippet": stripped[:140]})
+                elif ext in {".php", ".html", ".vue", ".jsx", ".tsx", ".css", ".scss"} and not is_theme_file:
+                    # Skip CSS custom property definitions (--token: #...)
+                    if WEB_HEX_RE.search(line) and not re.match(r"^\s*--[a-zA-Z0-9_-]+\s*:", line):
+                        counts["web_hex_color"] += 1
+                        file_counts["web_hex_color"] += 1
+                        if len(hits) < 500:
+                            hits.append({"type": "web_hex_color", "file": f_rel, "line": i, "snippet": stripped[:140]})
+
+                if PLACEHOLDER_RE.search(line):
+                    counts["placeholder_or_todo"] += 1
+                    file_counts["placeholder_or_todo"] += 1
+                    if len(hits) < 500:
+                        hits.append({"type": "placeholder_or_todo", "file": f_rel, "line": i, "snippet": stripped[:140]})
+
+                if HARDCODE_CURRENCY_RE.search(line):
+                    counts["hardcoded_currency_amount"] += 1
+                    file_counts["hardcoded_currency_amount"] += 1
+                    if len(hits) < 500:
+                        hits.append({"type": "hardcoded_currency_amount", "file": f_rel, "line": i, "snippet": stripped[:140]})
+
+            if SCREEN_FILE_HINT.search(fname) or ("screens/" in f_rel.lower() or "pages/" in f_rel.lower()):
+                has_loading = bool(LOADING_HINT.search(text))
+                has_empty = bool(EMPTY_HINT.search(text))
+                has_error = bool(ERROR_HINT.search(text))
+                icon_btns = len(DART_ICON_BTN_RE.findall(text)) if ext == ".dart" else 0
+                a11y_labels = len(TOOLTIP_RE.findall(text)) if ext == ".dart" else 0
+                missing = [k for k, v in [("loading", has_loading), ("empty", has_empty), ("error", has_error)] if not v]
+                screen_checks.append({
+                    "file": f_rel,
+                    "missing_states": missing,
+                    "hardcode_count": sum(file_counts.values()),
+                    "icon_buttons": icon_btns,
+                    "a11y_labels": a11y_labels,
+                })
+
+    # Sort worst screens first
+    screen_checks.sort(key=lambda s: (len(s["missing_states"]), s["hardcode_count"]), reverse=True)
+
+    return {
+        "schema": "driftkit.ux.v1",
+        "repo_root": str(repo),
+        "summary": {
+            "ui_files_scanned": files_scanned,
+            "theme_files_detected": len(theme_files),
+            "screens_profiled": len(screen_checks),
+            "issue_counts": dict(counts),
+            "screens_missing_all_3_states": sum(1 for s in screen_checks if len(s["missing_states"]) == 3),
+        },
+        "theme_files": theme_files[:50],
+        "top_screens_to_review": screen_checks[:120],
+        "sample_hits": hits,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Scan UI/UX files for hardcodes, theme drift, and missing states.")
+    parser.add_argument("repo", nargs="?", default=".", help="Repository root path")
+    parser.add_argument("--out", default="_audit/ux-index.json", help="Output JSON path")
+    args = parser.parse_args()
+
+    repo = Path(args.repo).resolve()
+    if not repo.is_dir():
+        raise SystemExit(f"Repository path not found: {repo}")
+
+    report = scan_repo(repo)
+    out_path = Path(args.out)
+    if not out_path.is_absolute():
+        out_path = repo / out_path
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    s = report["summary"]
+    print(f"[drift-ux] scanned {s['ui_files_scanned']} UI files in {repo}")
+    print(f"  theme_files={s['theme_files_detected']} screens={s['screens_profiled']} missing_all_3_states={s['screens_missing_all_3_states']}")
+    print(f"  issue_counts={s['issue_counts']}")
+    print(f"  wrote: {out_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

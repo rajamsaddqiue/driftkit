@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""Deterministic, zero-dependency repo fingerprinter and core wiring indexer."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any
+
+SKIP_DIRS = {
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "vendor",
+    "build",
+    "dist",
+    "out",
+    ".dart_tool",
+    ".gradle",
+    ".idea",
+    ".vscode",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "storage",
+    "cache",
+    "coverage",
+    ".next",
+    ".nuxt",
+    "Pods",
+    "_audit",
+}
+
+MANIFEST_FILES = {
+    "composer.json": "php",
+    "package.json": "node",
+    "pubspec.yaml": "flutter_or_dart",
+    "pyproject.toml": "python",
+    "requirements.txt": "python",
+    "go.mod": "go",
+    "Cargo.toml": "rust",
+    "pom.xml": "java",
+    "Gemfile": "ruby",
+}
+
+DOC_PATTERNS = re.compile(
+    r"^(readme|agents|claude|architecture|security|design|api|url_map|blueprint|contributing|changelog).*\.(md|txt)$",
+    re.IGNORECASE,
+)
+
+MODULE_DIR_NAMES = {
+    "modules",
+    "addons",
+    "plugins",
+    "packages",
+    "extensions",
+    "features",
+    "apps",
+    "services",
+}
+
+ROUTE_PATTERNS = [
+    # Laravel PHP: Route::get('/path', ...)
+    re.compile(
+        r"Route::(?P<verb>get|post|put|patch|delete|options|any|match|resource|apiResource)\s*\(\s*['\"](?P<path>[^'\"]+)['\"]",
+        re.IGNORECASE,
+    ),
+    # Express / Fastify / Hono: app.get('/path', ...) or router.post('/path', ...)
+    re.compile(
+        r"\b(?:app|router|server)\.(?P<verb>get|post|put|patch|delete|all)\s*\(\s*['\"](?P<path>/[^'\"]*)['\"]",
+        re.IGNORECASE,
+    ),
+    # FastAPI / Flask: @app.get("/path") / @router.post("/path") / @bp.route("/path")
+    re.compile(
+        r"@(?:app|router|bp|blueprint)\.(?P<verb>get|post|put|patch|delete|route)\s*\(\s*['\"](?P<path>/[^'\"]*)['\"]",
+        re.IGNORECASE,
+    ),
+    # NestJS: @Get('path')
+    re.compile(
+        r"@(?P<verb>Get|Post|Put|Patch|Delete)\s*\(\s*['\"](?P<path>[^'\"]*)['\"]\s*\)"
+    ),
+    # Go Gin / Echo / Fiber / Chi
+    re.compile(
+        r"\.\s*(?P<verb>GET|POST|PUT|PATCH|DELETE|HandleFunc)\s*\(\s*['\"](?P<path>/[^'\"]*)['\"]"
+    ),
+]
+
+EVENT_DISPATCH_PATTERNS = [
+    re.compile(r"\bevent\s*\(\s*new\s+([A-Z][A-Za-z0-9_]+)"),
+    re.compile(r"\b([A-Z][A-Za-z0-9_]+)::dispatch\s*\("),
+    re.compile(r"\bemit\s*\(\s*['\"]([a-zA-Z0-9_.:-]+)['\"]"),
+    re.compile(r"\bdispatch\s*\(\s*new\s+([A-Z][A-Za-z0-9_]+)"),
+]
+
+EVENT_LISTENER_PATTERNS = [
+    re.compile(r"([A-Z][A-Za-z0-9_]+)::class\s*=>"),
+    re.compile(r"\bon\s*\(\s*['\"]([a-zA-Z0-9_.:-]+)['\"]"),
+    re.compile(r"implements\s+ShouldQueue"),
+]
+
+MODEL_PATTERNS = [
+    re.compile(r"class\s+([A-Z][A-Za-z0-9_]+)\s+extends\s+(?:Model|Authenticatable|Pivot)\b"),
+    re.compile(r"class\s+([A-Z][A-Za-z0-9_]+)\s*\([^)]*(?:BaseModel|models\.Model|Base)\b"),
+    re.compile(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"']?([a-zA-Z0-9_]+)[`\"']?", re.IGNORECASE),
+    re.compile(r"Schema::create\s*\(\s*['\"]([a-zA-Z0-9_]+)['\"]"),
+]
+
+SOURCE_EXTS = {
+    ".php",
+    ".py",
+    ".js",
+    ".ts",
+    ".jsx",
+    ".tsx",
+    ".go",
+    ".rb",
+    ".java",
+    ".kt",
+    ".rs",
+    ".dart",
+    ".json",
+    ".yaml",
+    ".yml",
+}
+
+
+def walk_repo(root: Path, max_depth: int = 12):
+    root_depth = len(root.parts)
+    for dirpath, dirnames, filenames in os.walk(root):
+        current = Path(dirpath)
+        depth = len(current.parts) - root_depth
+        if depth >= max_depth:
+            dirnames[:] = []
+            continue
+        dirnames[:] = [
+            d for d in sorted(dirnames)
+            if d not in SKIP_DIRS and not d.endswith(".egg-info")
+        ]
+        yield current, dirnames, sorted(filenames)
+
+
+def read_text_safe(path: Path, max_bytes: int = 512_000) -> str:
+    try:
+        if path.stat().st_size > max_bytes:
+            return ""
+        return path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+
+
+def rel(path: Path, root: Path) -> str:
+    return path.relative_to(root).as_posix()
+
+
+def normalize_path(raw: str) -> str:
+    p = raw.strip()
+    if not p.startswith("/"):
+        p = "/" + p
+    p = re.sub(r"/+", "/", p)
+    if len(p) > 1 and p.endswith("/"):
+        p = p[:-1]
+    p = re.sub(r"\{[^}]+\}", "{param}", p)
+    p = re.sub(r"<[^>]+>", "{param}", p)
+    p = re.sub(r":[a-zA-Z_][a-zA-Z0-9_]*", "{param}", p)
+    return p.lower()
+
+
+def scan_repo(root: Path) -> dict[str, Any]:
+    stacks: list[dict[str, str]] = []
+    docs: list[str] = []
+    modules: list[dict[str, str]] = []
+    routes: list[dict[str, Any]] = []
+    models: list[dict[str, str]] = []
+    dispatches: list[dict[str, Any]] = []
+    listeners: set[str] = set()
+    file_counts: Counter[str] = Counter()
+    module_seen: set[str] = set()
+
+    for current, dirnames, filenames in walk_repo(root):
+        rel_dir = rel(current, root)
+        depth = 0 if current == root else len(current.relative_to(root).parts)
+
+        # Detect module/addon roots (within first 3 levels)
+        if depth <= 3 and current.name.lower() in MODULE_DIR_NAMES:
+            for d in dirnames:
+                mod_path = rel(current / d, root)
+                if mod_path not in module_seen:
+                    module_seen.add(mod_path)
+                    modules.append({"name": d, "path": mod_path, "container": current.name})
+
+        for fname in filenames:
+            fpath = current / fname
+            f_rel = rel(fpath, root)
+            ext = fpath.suffix.lower()
+            if ext:
+                file_counts[ext] += 1
+
+            if fname in MANIFEST_FILES and depth <= 2:
+                stacks.append({
+                    "manifest": f_rel,
+                    "ecosystem": MANIFEST_FILES[fname],
+                })
+
+            if DOC_PATTERNS.match(fname) and depth <= 3:
+                docs.append(f_rel)
+
+            if ext not in SOURCE_EXTS:
+                continue
+            if fname.endswith((".g.dart", ".freezed.dart", ".min.js", ".lock")):
+                continue
+
+            text = read_text_safe(fpath)
+            if not text:
+                continue
+            lines = text.splitlines()
+
+            is_route_file = (
+                "route" in f_rel.lower()
+                or "controller" in f_rel.lower()
+                or ext in {".py", ".js", ".ts", ".go"}
+            )
+            if is_route_file:
+                for i, line in enumerate(lines, start=1):
+                    for pat in ROUTE_PATTERNS:
+                        for m in pat.finditer(line):
+                            verb = m.group("verb").upper()
+                            raw_path = m.group("path")
+                            if raw_path.startswith(("http://", "https://")):
+                                continue
+                            routes.append({
+                                "verb": verb,
+                                "path": raw_path,
+                                "norm_path": normalize_path(raw_path),
+                                "file": f_rel,
+                                "line": i,
+                                "snippet": line.strip()[:140],
+                            })
+
+            for i, line in enumerate(lines, start=1):
+                for pat in MODEL_PATTERNS:
+                    m = pat.search(line)
+                    if m:
+                        models.append({
+                            "name": m.group(1),
+                            "file": f_rel,
+                            "line": i,
+                        })
+                for pat in EVENT_DISPATCH_PATTERNS:
+                    m = pat.search(line)
+                    if m:
+                        dispatches.append({
+                            "symbol": m.group(1),
+                            "file": f_rel,
+                            "line": i,
+                        })
+                for pat in EVENT_LISTENER_PATTERNS:
+                    m = pat.search(line)
+                    if m and m.groups():
+                        listeners.add(m.group(1))
+
+    # Detect duplicate verb+path definitions
+    route_buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for r in routes:
+        route_buckets[(r["verb"], r["norm_path"])].append(r)
+
+    duplicate_routes = [
+        {"verb": verb, "norm_path": npath, "count": len(items), "locations": [f"{x['file']}:{x['line']}" for x in items[:6]]}
+        for (verb, npath), items in sorted(route_buckets.items())
+        if len(items) > 1
+    ]
+
+    # Dispatched events without obvious listener registration
+    orphan_events = []
+    seen_orphan: set[tuple[str, str]] = set()
+    for d in dispatches:
+        sym = d["symbol"]
+        if sym not in listeners and (sym, d["file"]) not in seen_orphan:
+            seen_orphan.add((sym, d["file"]))
+            orphan_events.append(d)
+
+    return {
+        "schema": "driftkit.core.v1",
+        "repo_root": str(root.resolve()),
+        "summary": {
+            "manifests": len(stacks),
+            "docs": len(docs),
+            "modules_or_addons": len(modules),
+            "routes_total": len(routes),
+            "unique_route_signatures": len(route_buckets),
+            "duplicate_route_signatures": len(duplicate_routes),
+            "models_or_tables": len(models),
+            "event_dispatches": len(dispatches),
+            "orphan_event_candidates": len(orphan_events),
+        },
+        "stacks": stacks,
+        "docs": docs[:50],
+        "top_extensions": file_counts.most_common(12),
+        "modules": modules[:100],
+        "duplicate_routes": duplicate_routes[:100],
+        "orphan_event_candidates": orphan_events[:100],
+        "routes": routes[:1500],
+        "models": models[:500],
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build compact core/module/addon index for drift-core.")
+    parser.add_argument("repo", nargs="?", default=".", help="Path to target repository")
+    parser.add_argument("--out", default="_audit/core-index.json", help="Output JSON path (relative to repo or absolute)")
+    args = parser.parse_args()
+
+    root = Path(args.repo).resolve()
+    if not root.is_dir():
+        raise SystemExit(f"Repository path not found: {root}")
+
+    report = scan_repo(root)
+    out_path = Path(args.out)
+    if not out_path.is_absolute():
+        out_path = root / out_path
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    s = report["summary"]
+    print(f"[drift-core] indexed: {root}")
+    print(f"  manifests={s['manifests']} docs={s['docs']} modules={s['modules_or_addons']}")
+    print(f"  routes={s['routes_total']} unique={s['unique_route_signatures']} dupes={s['duplicate_route_signatures']}")
+    print(f"  models={s['models_or_tables']} dispatches={s['event_dispatches']} orphan_event_candidates={s['orphan_event_candidates']}")
+    print(f"  wrote: {out_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
