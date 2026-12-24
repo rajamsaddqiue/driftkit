@@ -63,10 +63,10 @@ FLUTTER_CALL_PATTERNS = [
 ]
 
 LARAVEL_PREFIX_RE = re.compile(r"Route::prefix\s*\(\s*['\"]([^'\"]+)['\"]", re.IGNORECASE)
-FLUTTER_FROMJSON_KEY_RE = re.compile(r"json\s*\[\s*['\"]([a-zA-Z0-9_]+)['\"]\s*\]")
+FLUTTER_FROMJSON_KEY_RE = re.compile(r"\b(?:json|map|data)\s*\??\s*\[\s*['\"]([a-zA-Z0-9_]+)['\"]\s*\]")
 BACKEND_ROLE_RE = re.compile(r"(?:role|permission|can|middleware)\s*[:(]\s*['\"]([a-zA-Z0-9_.:|,-]+)['\"]", re.IGNORECASE)
 FLUTTER_ROLE_RE = re.compile(r"(?:hasRole|hasPermission|canAccess|role\s*==|permission\s*==)\s*\(?['\"]([a-zA-Z0-9_.:-]+)['\"]", re.IGNORECASE)
-MOCK_HINT_RE = re.compile(r"\b(mock|dummy|fakeData|sampleData|placeholderData|TODO.*api|hardcoded)\b", re.IGNORECASE)
+MOCK_HINT_RE = re.compile(r"\b(mock|dummy|fakeData|sampleData|placeholderData|TODO.*api|hardcoded|Future\.delayed)\b", re.IGNORECASE)
 
 
 def walk_files(root: Path, exts: set[str]):
@@ -152,20 +152,26 @@ def scan_backend(backend_root: Path, repo_root: Path) -> dict[str, Any]:
             continue
         lines = text.splitlines()
 
-        is_route_like = "route" in f_rel.lower() or fpath.suffix.lower() in {".py", ".js", ".ts", ".go"}
-        active_prefix = ""
+        is_route_like = "route" in f_rel.lower() or fpath.suffix.lower() in {".py", ".js", ".ts", ".jsx", ".tsx", ".go"}
+        prefix_stack: list[tuple[str, int]] = []
+        brace_depth = 0
         if is_route_like:
             for i, line in enumerate(lines, start=1):
                 pm = LARAVEL_PREFIX_RE.search(line)
                 if pm:
-                    active_prefix = pm.group(1).strip("/")
+                    prefix_stack.append((pm.group(1).strip("/"), brace_depth))
+                active_prefix = "/".join(p for p, _ in prefix_stack if p)
                 for pat in BACKEND_ROUTE_PATTERNS:
                     for m in pat.finditer(line):
                         verb = m.group("verb").upper()
                         raw = m.group("path")
                         if raw.startswith(("http://", "https://")):
                             continue
-                        combined = f"/{active_prefix}/{raw.lstrip('/')}" if active_prefix and not raw.startswith(("/api", "/" + active_prefix)) else raw
+                        combined = (
+                            f"/{active_prefix}/{raw.lstrip('/')}"
+                            if active_prefix and not raw.startswith(("/api", "/" + active_prefix))
+                            else raw
+                        )
                         endpoints.append({
                             "verb": verb,
                             "raw_path": raw,
@@ -174,6 +180,9 @@ def scan_backend(backend_root: Path, repo_root: Path) -> dict[str, Any]:
                             "file": f_rel,
                             "line": i,
                         })
+                brace_depth += line.count("{") - line.count("}")
+                while prefix_stack and brace_depth <= prefix_stack[-1][1]:
+                    prefix_stack.pop()
 
         for m in BACKEND_ROLE_RE.finditer(text):
             token = m.group(1).strip()
@@ -219,7 +228,13 @@ def scan_flutter(flutter_root: Path, repo_root: Path) -> dict[str, Any]:
                     })
 
             if MOCK_HINT_RE.search(line):
-                mock_hints.append({"file": f_rel, "line": i, "snippet": line.strip()[:140]})
+                stripped = line.strip()
+                mock_hints.append({
+                    "file": f_rel,
+                    "line": i,
+                    "is_comment": stripped.startswith(("//", "/*", "*")),
+                    "snippet": stripped[:140],
+                })
 
         for m in FLUTTER_FROMJSON_KEY_RE.finditer(text):
             key = m.group(1)

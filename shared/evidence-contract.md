@@ -1,11 +1,11 @@
 # Evidence Contract & Verification Protocol
 
-Every `driftkit` skill (`drift-core`, `drift-sync`, `drift-sec`, `drift-ux`) follows this contract. No exceptions.
+Every `driftkit` skill (`drift-guard`, `drift-core`, `drift-sync`, `drift-sec`, `drift-ux`) obeys this contract. No exceptions.
 
 ## 1. Zero-Hallucination Evidence Rule
 
 Every finding MUST include:
-- **ID**: `<PREFIX>-<NNN>` (`DC-001`, `DS-001`, `DSEC-001`, `DUX-001`)
+- **ID**: `<PREFIX>-<NNN>` (`DG-001`, `DC-001`, `DS-001`, `DSEC-001`, `DUX-001`)
 - **Severity**: `CRITICAL` | `HIGH` | `MEDIUM` | `LOW`
 - **Status**:
   - `CONFIRMED` — Both sides (or the exact defective line + surrounding context) were directly read and verified.
@@ -16,22 +16,31 @@ Every finding MUST include:
 - **Evidence B**: Matching `relative/path:line` (or `MISSING` with the exact search query/index key checked).
 - **Impact**: One concrete sentence explaining what breaks for a user, tenant, or system.
 - **Fix**: Minimal root-cause change citing exact file and line target.
-- **Verify**: Exact command, curl request, or test needed to confirm the fix.
+- **Verify**: Exact command, HTTP request, or test needed to confirm the fix.
 
 If you did NOT read the file or run the script/command, you MUST NOT mark an item `PASS`, `CLEAN`, `FIXED`, or `CONFIRMED`.
 
-## 2. Token Budget Discipline
+## 2. Verification-Before-Claim Gate
 
-1. **Scripts scan; LLMs reason.** Run the skill's Python script in `scripts/` first. Read the compact JSON report in `_audit/`. Never read entire source directories into context.
+Before stating any change is fixed, passing, or complete:
+1. Run the smallest real verification command (unit test, linter, typecheck, scanner, or HTTP/CLI check).
+2. Read the actual exit code and output.
+3. Quote the exact command and observed result (e.g., `python -m unittest discover -s tests -v -> OK (6 tests)`).
+4. If no test/runtime environment is available, explicitly mark the item `FIXED_PENDING_VERIFY` — never `FIXED_VERIFIED`.
+
+## 3. Token Budget Discipline
+
+1. **Scripts scan; LLMs reason.** Run the skill's Python script in `scripts/` first. Read the compact JSON report in `_audit/`. Never dump entire source trees into context.
 2. **Narrow slices only.** Open only the exact line windows flagged by the JSON report (typically 20–60 lines around each hit).
 3. **Batch by module.** Complete one module/feature group per pass, persist results to `_audit/ledger.json`, then move to the next.
-4. **Never audit and edit in one pass** unless the user explicitly asks for fixes. Complete the verified ledger first, then fix one ID at a time and re-verify.
+4. **Separate audit and edit phases.** Unless the user explicitly asks for immediate fixes, complete the verified ledger first, then fix one ID at a time and re-verify.
+5. **No redundant reads or output.** Never re-read an unchanged file already in context or re-explain untouched code.
 
-## 3. Secret Redaction
+## 4. Secret Redaction
 
-Never print, copy, or commit live secrets, tokens, private keys, passwords, or `.env` values. Always emit redacted previews (`ab12...<REDACTED>`).
+Never print, copy, log, or commit live secrets, tokens, private keys, database connection strings with passwords, or `.env` values. Always emit redacted previews (`ab12...<REDACTED>`).
 
-## 4. Honest Coverage Ledger
+## 5. Honest Coverage Ledger
 
 Every final report MUST end with:
 ```text
@@ -43,8 +52,8 @@ Coverage:
 - Not checked: <N> (list exact modules/areas skipped)
 - Blind spots: <runtime-only paths, external services, compiled binaries>
 ```
-Never claim "zero bugs", "100% secure", or "fully verified" without runtime execution evidence.
+Never claim "zero bugs", "100% secure", "production ready", or "fully verified" without runtime execution evidence covering that claim.
 
-## 5. Finding State Lifecycle
+## 6. Finding State Lifecycle
 
-`OPEN` -> `FIXED_PENDING_VERIFY` -> `FIXED_VERIFIED` (only after running the verification command and observing pass output) or `WONT_FIX` (with reason).
+`OPEN` -> `FIXED_PENDING_VERIFY` -> `FIXED_VERIFIED` (only after running the verification command and observing pass output) or `WONT_FIX` (with concrete reason).

@@ -5,7 +5,7 @@ description: Audit real parity between any backend API and its Flutter client ac
 
 # drift-sync — Backend <-> Flutter Parity & RBAC Audit
 
-Follow the shared evidence contract: never assume parity, never fake confirmations, and never hardcode endpoints, role names, or paths. Discover both sides dynamically.
+Follow the shared evidence contract (`references/evidence-contract.md`) and engineering laws (`references/ai-engineering-laws.md`): never assume parity, never fake confirmations, and never hardcode endpoints, role names, or paths. Discover both sides dynamically.
 
 ## Rules
 - **Run the dual-side diff script first.** Do not dump full route or Dart files into context.

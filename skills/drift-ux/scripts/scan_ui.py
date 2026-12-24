@@ -46,7 +46,9 @@ TOOLTIP_RE = re.compile(r"(tooltip:|semanticLabel:|Semantics\()")
 
 LOADING_HINT = re.compile(r"(isLoading|CircularProgressIndicator|Shimmer|skeleton|AsyncValue\.loading|loading\s*\?)", re.IGNORECASE)
 EMPTY_HINT = re.compile(r"(isEmpty|no\s+(?:data|items|results|records|orders|products)|EmptyState|empty_state)", re.IGNORECASE)
-ERROR_HINT = re.compile(r"(hasError|errorMessage|catch\s*\(|Retry|onError|AsyncValue\.error)", re.IGNORECASE)
+ERROR_HINT = re.compile(r"(hasError|errorMessage|Retry|onError|AsyncValue\.error)", re.IGNORECASE)
+SILENT_CATCH_RE = re.compile(r"\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}")
+FAKE_DELAY_RE = re.compile(r"\bFuture\.delayed\s*\(")
 
 
 def scan_repo(repo: Path) -> dict[str, Any]:
@@ -120,6 +122,18 @@ def scan_repo(repo: Path) -> dict[str, Any]:
                     file_counts["hardcoded_currency_amount"] += 1
                     if len(hits) < 500:
                         hits.append({"type": "hardcoded_currency_amount", "file": f_rel, "line": i, "snippet": stripped[:140]})
+
+                if SILENT_CATCH_RE.search(line):
+                    counts["silent_catch"] += 1
+                    file_counts["silent_catch"] += 1
+                    if len(hits) < 500:
+                        hits.append({"type": "silent_catch", "file": f_rel, "line": i, "snippet": stripped[:140]})
+
+                if ext == ".dart" and FAKE_DELAY_RE.search(line):
+                    counts["fake_delay_hint"] += 1
+                    file_counts["fake_delay_hint"] += 1
+                    if len(hits) < 500:
+                        hits.append({"type": "fake_delay_hint", "file": f_rel, "line": i, "snippet": stripped[:140]})
 
             if SCREEN_FILE_HINT.search(fname) or ("screens/" in f_rel.lower() or "pages/" in f_rel.lower()):
                 has_loading = bool(LOADING_HINT.search(text))

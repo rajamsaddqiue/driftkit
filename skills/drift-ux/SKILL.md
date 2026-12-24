@@ -5,7 +5,7 @@ description: Audit UI/UX quality, hardcoded colors/strings/currency/brand values
 
 # drift-ux — Backend <-> Flutter UI/UX & Dynamic Data Audit
 
-Follow the shared evidence contract: never invent visual findings for screens you did not run or render. Separate `CONFIRMED` static code findings from `RUNTIME_CHECK_NEEDED` items. Discover the project's actual theme tokens and dynamic branding rules first—zero hardcoded colors or design rules.
+Follow the shared evidence contract (`references/evidence-contract.md`) and engineering laws (`references/ai-engineering-laws.md`): never invent visual findings for screens you did not run or render. Separate `CONFIRMED` static code findings from `RUNTIME_CHECK_NEEDED` items. Discover the project's actual theme tokens and dynamic branding rules first—zero hardcoded colors or design rules.
 
 ## Rules
 - **Run the UI scanner first.** Do not load entire view/screen trees into context.

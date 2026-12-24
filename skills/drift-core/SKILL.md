@@ -5,7 +5,7 @@ description: Audit core features, modules, plugins, and addons in any codebase f
 
 # drift-core — Core, Module & Addon Wiring Audit
 
-Follow the shared evidence contract: never mark anything `PASS`, `CLEAN`, or `FIXED` without direct `path:line` evidence or observed command output. Zero hardcoded framework names, paths, or module names—discover everything dynamically.
+Follow the shared evidence contract (`references/evidence-contract.md`) and engineering laws (`references/ai-engineering-laws.md`): never mark anything `PASS`, `CLEAN`, or `FIXED` without direct `path:line` evidence or observed command output. Zero hardcoded framework names, paths, or module names—discover everything dynamically.
 
 ## Rules
 - **Run the scanner script first.** Do not read whole source trees into context.

@@ -9,14 +9,15 @@ from pathlib import Path
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Install driftkit skills (drift-core, drift-sync, drift-sec, drift-ux).")
+    parser = argparse.ArgumentParser(description="Install driftkit skills (drift-guard, drift-core, drift-sync, drift-sec, drift-ux).")
     parser.add_argument("--target", required=True, help="Destination skills directory (e.g. .agents/skills)")
     parser.add_argument("--force", action="store_true", help="Overwrite existing skill directories")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent
     skills_src = repo_root / "skills"
-    shared_src = repo_root / "shared" / "evidence-contract.md"
+    shared_dir = repo_root / "shared"
+    shared_files = sorted(p for p in shared_dir.iterdir() if p.is_file() and p.suffix == ".md")
     target_root = Path(args.target).expanduser().resolve()
     target_root.mkdir(parents=True, exist_ok=True)
 
@@ -31,7 +32,8 @@ def main() -> int:
         shutil.copytree(skill_dir, dst)
         refs_dir = dst / "references"
         refs_dir.mkdir(exist_ok=True)
-        shutil.copy2(shared_src, refs_dir / "evidence-contract.md")
+        for shared_file in shared_files:
+            shutil.copy2(shared_file, refs_dir / shared_file.name)
         installed.append(skill_dir.name)
         print(f"[ok] installed {skill_dir.name} -> {dst}")
 

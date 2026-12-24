@@ -99,9 +99,16 @@ EVENT_DISPATCH_PATTERNS = [
 
 EVENT_LISTENER_PATTERNS = [
     re.compile(r"([A-Z][A-Za-z0-9_]+)::class\s*=>"),
+    re.compile(r"Event::listen\s*\(\s*([A-Z][A-Za-z0-9_]+)::class"),
     re.compile(r"\bon\s*\(\s*['\"]([a-zA-Z0-9_.:-]+)['\"]"),
-    re.compile(r"implements\s+ShouldQueue"),
 ]
+
+STUB_HINT_RE = re.compile(
+    r"(?:NotImplementedError|UnimplementedError|TODO\s*:\s*implement|FIXME\s*:\s*implement|throw\s+new\s+(?:Error|Exception)\s*\(\s*['\"]not implemented)",
+    re.IGNORECASE,
+)
+
+EMPTY_CATCH_RE = re.compile(r"\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}")
 
 MODEL_PATTERNS = [
     re.compile(r"class\s+([A-Z][A-Za-z0-9_]+)\s+extends\s+(?:Model|Authenticatable|Pivot)\b"),
@@ -178,11 +185,12 @@ def scan_repo(root: Path) -> dict[str, Any]:
     models: list[dict[str, str]] = []
     dispatches: list[dict[str, Any]] = []
     listeners: set[str] = set()
+    stubs: list[dict[str, Any]] = []
+    empty_catches: list[dict[str, Any]] = []
     file_counts: Counter[str] = Counter()
     module_seen: set[str] = set()
 
     for current, dirnames, filenames in walk_repo(root):
-        rel_dir = rel(current, root)
         depth = 0 if current == root else len(current.relative_to(root).parts)
 
         # Detect module/addon roots (within first 3 levels)
@@ -222,7 +230,7 @@ def scan_repo(root: Path) -> dict[str, Any]:
             is_route_file = (
                 "route" in f_rel.lower()
                 or "controller" in f_rel.lower()
-                or ext in {".py", ".js", ".ts", ".go"}
+                or ext in {".py", ".js", ".ts", ".jsx", ".tsx", ".go", ".rb", ".java", ".kt", ".rs"}
             )
             if is_route_file:
                 for i, line in enumerate(lines, start=1):
@@ -262,6 +270,18 @@ def scan_repo(root: Path) -> dict[str, Any]:
                     m = pat.search(line)
                     if m and m.groups():
                         listeners.add(m.group(1))
+                if STUB_HINT_RE.search(line) and len(stubs) < 100:
+                    stubs.append({
+                        "file": f_rel,
+                        "line": i,
+                        "snippet": line.strip()[:140],
+                    })
+                if EMPTY_CATCH_RE.search(line) and len(empty_catches) < 100:
+                    empty_catches.append({
+                        "file": f_rel,
+                        "line": i,
+                        "snippet": line.strip()[:140],
+                    })
 
     # Detect duplicate verb+path definitions
     route_buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
@@ -296,6 +316,8 @@ def scan_repo(root: Path) -> dict[str, Any]:
             "models_or_tables": len(models),
             "event_dispatches": len(dispatches),
             "orphan_event_candidates": len(orphan_events),
+            "stub_or_unimplemented_hints": len(stubs),
+            "empty_catch_blocks": len(empty_catches),
         },
         "stacks": stacks,
         "docs": docs[:50],
@@ -303,6 +325,8 @@ def scan_repo(root: Path) -> dict[str, Any]:
         "modules": modules[:100],
         "duplicate_routes": duplicate_routes[:100],
         "orphan_event_candidates": orphan_events[:100],
+        "stub_or_unimplemented_hints": stubs,
+        "empty_catch_blocks": empty_catches,
         "routes": routes[:1500],
         "models": models[:500],
     }
@@ -330,6 +354,7 @@ def main() -> int:
     print(f"  manifests={s['manifests']} docs={s['docs']} modules={s['modules_or_addons']}")
     print(f"  routes={s['routes_total']} unique={s['unique_route_signatures']} dupes={s['duplicate_route_signatures']}")
     print(f"  models={s['models_or_tables']} dispatches={s['event_dispatches']} orphan_event_candidates={s['orphan_event_candidates']}")
+    print(f"  stubs={s['stub_or_unimplemented_hints']} empty_catches={s['empty_catch_blocks']}")
     print(f"  wrote: {out_path}")
     return 0
 

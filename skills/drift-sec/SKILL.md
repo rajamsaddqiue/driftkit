@@ -5,7 +5,7 @@ description: Defensive security and vulnerability audit across any backend and F
 
 # drift-sec — Backend <-> Flutter Security & Leak Audit
 
-Follow the shared evidence contract: defensive audit only. Never generate exploits, never exfiltrate data, and NEVER print real secret values—redact them (`ab12...<REDACTED>`). Never claim a codebase is "100% secure."
+Follow the shared evidence contract (`references/evidence-contract.md`) and engineering laws (`references/ai-engineering-laws.md`): defensive audit only. Never generate exploits, never exfiltrate data, and NEVER print real secret values—redact them (`ab12...<REDACTED>`). Never claim a codebase is "100% secure."
 
 ## Rules
 - **Run the secret-redacting scanner first.** Never dump `.env`, keystores, or raw credentials into context.

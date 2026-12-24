@@ -53,12 +53,14 @@ SCAN_EXTS = {
 }
 
 SECRET_VALUE_RE = re.compile(
-    r"(?i)(sk-[a-z0-9_-]{12,}|pk_live_[a-z0-9]{12,}|sk_live_[a-z0-9]{12,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})"
+    r"(?i)(sk-[a-z0-9_-]{12,}|pk_live_[a-z0-9]{12,}|sk_live_[a-z0-9]{12,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,}|SG\.[A-Za-z0-9_-]{16,}|ya29\.[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}|(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?)://[^/\s:@]+:[^/\s@]+@[^\s'\"]+)"
 )
 
 RULES: list[tuple[str, str, str, str, re.Pattern[str], set[str] | None]] = [
-    ("CRITICAL", "SEC-SECRET-KEY", "CWE-798", "Potential hardcoded API/cloud secret",
-     re.compile(r"(sk-[a-zA-Z0-9_-]{16,}|AIza[0-9A-Za-z_-]{25,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|sk_live_[a-zA-Z0-9]{16,})"), None),
+    ("CRITICAL", "SEC-SECRET-KEY", "CWE-798", "Potential hardcoded API/cloud secret or JWT",
+     re.compile(r"(sk-[a-zA-Z0-9_-]{16,}|AIza[0-9A-Za-z_-]{25,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|sk_live_[a-zA-Z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{16,}|SG\.[A-Za-z0-9_-]{16,}|ya29\.[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,})"), None),
+    ("CRITICAL", "SEC-DB-DSN", "CWE-798", "Database connection string with embedded credentials",
+     re.compile(r"(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?)://[^/\s:@]+:[^/\s@]+@[^\s'\"]+"), None),
     ("CRITICAL", "SEC-PRIVKEY", "CWE-798", "Private key header embedded in source",
      re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"), None),
     ("HIGH", "SEC-SQL-RAW", "CWE-89", "Raw SQL call with possible variable interpolation",
@@ -71,6 +73,12 @@ RULES: list[tuple[str, str, str, str, re.Pattern[str], set[str] | None]] = [
      re.compile(r"\bwithoutGlobalScope(?:s)?\s*\("), {".php"}),
     ("HIGH", "SEC-MASS-ASSIGN", "CWE-915", "Unfiltered request->all() passed to create/update/fill",
      re.compile(r"(?:create|update|fill)\s*\(\s*\$request->all\s*\(\s*\)"), {".php"}),
+    ("HIGH", "SEC-MASS-ASSIGN-JS", "CWE-915", "Unfiltered req.body spread/passed directly into DB write",
+     re.compile(r"(?:\.(?:create|update|insert|findOneAndUpdate)\s*\(\s*(?:req\.body|\{\s*\.\.\.req\.body))"), {".js", ".ts"}),
+    ("HIGH", "SEC-SECRET-FALLBACK", "CWE-798", "Hardcoded fallback secret/JWT key in code",
+     re.compile(r"(?:SECRET|JWT_KEY|API_KEY)\s*(?:\|\||\?\?|\?:)\s*['\"][^'\"]{3,}['\"]"), {".js", ".ts", ".php", ".py"}),
+    ("HIGH", "SEC-WEAK-HASH", "CWE-328", "Weak hash (MD5/SHA1) near password/token context",
+     re.compile(r"\b(?:md5|sha1)\s*\([^)]*(?:pass|pwd|secret|token)", re.IGNORECASE), {".php", ".py", ".js", ".ts"}),
     ("HIGH", "SEC-XSS-RAW", "CWE-79", "Unescaped raw HTML rendering sink",
      re.compile(r"(\{!!\s*\$|dangerouslySetInnerHTML|v-html\s*=|innerHTML\s*=)"), {".php", ".js", ".ts", ".jsx", ".tsx"}),
     ("HIGH", "SEC-TLS-BYPASS", "CWE-295", "TLS certificate validation disabled",

@@ -11,6 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = {
+    "guard": ROOT / "skills" / "drift-guard" / "scripts" / "preflight_guard.py",
     "core": ROOT / "skills" / "drift-core" / "scripts" / "discover_core.py",
     "sync": ROOT / "skills" / "drift-sync" / "scripts" / "diff_backend_flutter.py",
     "sec": ROOT / "skills" / "drift-sec" / "scripts" / "scan_security.py",
@@ -50,7 +51,8 @@ class DriftkitScriptTests(unittest.TestCase):
             "    Route::get('/orders', [OrderController::class, 'index']);\n"
             "    Route::post('/orders/{id}/cancel', [OrderController::class, 'cancel']);\n"
             "    Route::get('/admin/stats', [StatsController::class, 'index'])->middleware('role:admin');\n"
-            "});\n",
+            "});\n"
+            "Route::get('/health', [HealthController::class, 'index']);\n",
             encoding="utf-8",
         )
         (be / "app" / "Models" / "Order.php").write_text(
@@ -64,7 +66,9 @@ class DriftkitScriptTests(unittest.TestCase):
             "function cancel($request) {\n"
             "    event(new OrderCancelledEvent($id));\n"
             "    $apiKey = 'sk-1234567890abcdefghijklmnop';\n"
+            "    $dsn = 'postgres://admin:supersecret@db.internal:5432/app';\n"
             "    Order::create($request->all());\n"
+            "    try { doWork(); } catch (Exception $e) {}\n"
             "}\n",
             encoding="utf-8",
         )
@@ -105,6 +109,19 @@ class DriftkitScriptTests(unittest.TestCase):
         self.assertGreaterEqual(data["summary"]["duplicate_route_signatures"], 1)
         self.assertGreaterEqual(data["summary"]["models_or_tables"], 1)
         self.assertGreaterEqual(data["summary"]["orphan_event_candidates"], 1)
+        self.assertGreaterEqual(data["summary"]["empty_catch_blocks"], 1)
+
+    def test_preflight_guard_blocks_and_redacts(self) -> None:
+        data = run_script(SCRIPTS["guard"], self.repo, "guard-index.json")
+        raw_json = json.dumps(data)
+        self.assertEqual(data["summary"]["gate"], "BLOCKED")
+        self.assertNotIn("sk-1234567890abcdefghijklmnop", raw_json)
+        self.assertNotIn("supersecret", raw_json)
+        self.assertIn("<REDACTED>", raw_json)
+        rules = data["summary"]["by_rule"]
+        self.assertIn("GUARD-SECRET", rules)
+        self.assertIn("GUARD-SILENT-CATCH", rules)
+        self.assertIn("GUARD-MASS-ASSIGN", rules)
 
     def test_diff_backend_flutter(self) -> None:
         data = run_script(SCRIPTS["sync"], self.repo, "sync-index.json")
@@ -112,6 +129,10 @@ class DriftkitScriptTests(unittest.TestCase):
         self.assertEqual(data["summary"]["verb_mismatches"], 1)
         self.assertEqual(data["summary"]["flutter_only"], 1)
         self.assertGreaterEqual(data["summary"]["backend_only"], 1)
+        # Ensure /health outside Route::prefix('api') does NOT inherit /api prefix
+        health_eps = [e for e in data["diff"]["backend_only"] if e["raw_path"] == "/health"]
+        self.assertEqual(len(health_eps), 1)
+        self.assertEqual(health_eps[0]["norm_path"], "/health")
         self.assertIn("order_id", data["flutter_fromjson_keys"])
         self.assertGreaterEqual(data["summary"]["flutter_mock_hints"], 1)
 
@@ -119,9 +140,11 @@ class DriftkitScriptTests(unittest.TestCase):
         data = run_script(SCRIPTS["sec"], self.repo, "sec-index.json")
         raw_json = json.dumps(data)
         self.assertNotIn("sk-1234567890abcdefghijklmnop", raw_json)
+        self.assertNotIn("supersecret", raw_json)
         self.assertIn("<REDACTED>", raw_json)
         rules = data["summary"]["by_rule"]
         self.assertIn("SEC-SECRET-KEY", rules)
+        self.assertIn("SEC-DB-DSN", rules)
         self.assertIn("SEC-TENANT-BYPASS", rules)
         self.assertIn("SEC-MASS-ASSIGN", rules)
         self.assertIn("SEC-DART-CLEARTEXT", rules)
