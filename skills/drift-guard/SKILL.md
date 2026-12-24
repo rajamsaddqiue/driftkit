@@ -9,6 +9,8 @@ Read `references/ai-engineering-laws.md` and `references/evidence-contract.md` w
 
 ## Mandatory Build / Fix / Debug Loop
 
+> **Trivial-Edit Fast Path:** For single-line typo, doc, or formatting edits that touch no logic/data/auth boundaries, skip the 8-line plan and full ledger—just verify the changed line and run any relevant check.
+
 ### 1. Ground Truth First (Anti-Hallucination)
 - Before writing or calling any symbol, route, table column, env var, or package API, verify it exists in the actual repo (`manifest` + narrow source slice).
 - Read only the relevant 20–60 lines around each target site. Never dump whole directories into context.
@@ -35,7 +37,7 @@ Pass `--changed` (inside a git repo) to scan only modified/untracked files with 
 ```bash
 python scripts/preflight_guard.py <repo-root> --changed --out _audit/guard-index.json
 ```
-Triage every `CRITICAL` and `HIGH` hit before proceeding. Redact any secret previews (`ab12...<REDACTED>`).
+Exit code `2` means `gate=BLOCKED` (`CRITICAL`/`HIGH` hit); pass `--no-fail` only for audit-only runs. Remember: `gate=PASS` only means **no regex rule matched** — it does not prove absence of logic bugs, IDOR, or runtime errors. Triage every hit and redact any secret previews (`ab12...<REDACTED>`). Use inline `driftkit:ignore` only with a concrete reason.
 
 ### 5. Verification-Before-Claim Gate
 - Run the real test, linter, typecheck, or build command for the edited stack.

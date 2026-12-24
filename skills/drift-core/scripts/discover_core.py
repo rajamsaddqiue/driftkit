@@ -103,12 +103,11 @@ EVENT_LISTENER_PATTERNS = [
     re.compile(r"\bon\s*\(\s*['\"]([a-zA-Z0-9_.:-]+)['\"]"),
 ]
 
-STUB_HINT_RE = re.compile(
-    r"(?:NotImplementedError|UnimplementedError|TODO\s*:\s*implement|FIXME\s*:\s*implement|throw\s+new\s+(?:Error|Exception)\s*\(\s*['\"]not implemented)",
-    re.IGNORECASE,
-)
+STUB_HINT_RE = re.compile(r"(?:NotImplementedError|UnimplementedError|TODO\s*:\s*implement|FIXME\s*:\s*implement|throw\s+new\s+(?:Error|Exception)\s*\(\s*['\"]not implemented)", re.IGNORECASE)
 
-EMPTY_CATCH_RE = re.compile(r"\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}")
+EMPTY_CATCH_RE = re.compile(
+    r"\b(?:catch\s*(?:\([^)]*\))?|on\s+[A-Z][A-Za-z0-9_<>]*)\s*\{\s*(?://[^\n]*)?\s*\}|\bexcept\b[^\n:]*:\s*(?:#[^\n]*)?\n[ \t]*(?:pass\b|\.{3})|\bexcept\b[^\n:]*:[ \t]*(?:pass\b|\.{3})"
+)
 
 MODEL_PATTERNS = [
     re.compile(r"class\s+([A-Z][A-Za-z0-9_]+)\s+extends\s+(?:Model|Authenticatable|Pivot)\b"),
@@ -136,7 +135,8 @@ SOURCE_EXTS = {
 }
 
 
-def walk_repo(root: Path, max_depth: int = 12):
+def walk_repo(root: Path, max_depth: int = 12, excludes: set[str] | None = None):
+    skip = SKIP_DIRS.union(excludes or set())
     root_depth = len(root.parts)
     for dirpath, dirnames, filenames in os.walk(root):
         current = Path(dirpath)
@@ -146,18 +146,21 @@ def walk_repo(root: Path, max_depth: int = 12):
             continue
         dirnames[:] = [
             d for d in sorted(dirnames)
-            if d not in SKIP_DIRS and not d.endswith(".egg-info")
+            if d not in skip and not d.endswith(".egg-info")
         ]
         yield current, dirnames, sorted(filenames)
 
 
-def read_text_safe(path: Path, max_bytes: int = 512_000) -> str:
+MAX_FILE_BYTES = 512_000
+
+
+def read_text_safe(path: Path, max_bytes: int = MAX_FILE_BYTES) -> tuple[str, bool]:
     try:
         if path.stat().st_size > max_bytes:
-            return ""
-        return path.read_text(encoding="utf-8", errors="ignore")
+            return "", True
+        return path.read_text(encoding="utf-8", errors="ignore"), False
     except OSError:
-        return ""
+        return "", False
 
 
 def rel(path: Path, root: Path) -> str:
@@ -177,7 +180,7 @@ def normalize_path(raw: str) -> str:
     return p.lower()
 
 
-def scan_repo(root: Path) -> dict[str, Any]:
+def scan_repo(root: Path, excludes: set[str] | None = None) -> dict[str, Any]:
     stacks: list[dict[str, str]] = []
     docs: list[str] = []
     modules: list[dict[str, str]] = []
@@ -189,8 +192,9 @@ def scan_repo(root: Path) -> dict[str, Any]:
     empty_catches: list[dict[str, Any]] = []
     file_counts: Counter[str] = Counter()
     module_seen: set[str] = set()
+    skipped_oversized = 0
 
-    for current, dirnames, filenames in walk_repo(root):
+    for current, dirnames, filenames in walk_repo(root, excludes=excludes):
         depth = 0 if current == root else len(current.relative_to(root).parts)
 
         # Detect module/addon roots (within first 3 levels)
@@ -222,7 +226,10 @@ def scan_repo(root: Path) -> dict[str, Any]:
             if fname.endswith((".g.dart", ".freezed.dart", ".min.js", ".lock")):
                 continue
 
-            text = read_text_safe(fpath)
+            text, was_oversized = read_text_safe(fpath)
+            if was_oversized:
+                skipped_oversized += 1
+                continue
             if not text:
                 continue
             lines = text.splitlines()
@@ -234,6 +241,8 @@ def scan_repo(root: Path) -> dict[str, Any]:
             )
             if is_route_file:
                 for i, line in enumerate(lines, start=1):
+                    if "re.compile(" in line:
+                        continue
                     for pat in ROUTE_PATTERNS:
                         for m in pat.finditer(line):
                             verb = m.group("verb").upper()
@@ -250,6 +259,8 @@ def scan_repo(root: Path) -> dict[str, Any]:
                             })
 
             for i, line in enumerate(lines, start=1):
+                if "re.compile(" in line:
+                    continue
                 for pat in MODEL_PATTERNS:
                     m = pat.search(line)
                     if m:
@@ -276,11 +287,18 @@ def scan_repo(root: Path) -> dict[str, Any]:
                         "line": i,
                         "snippet": line.strip()[:140],
                     })
-                if EMPTY_CATCH_RE.search(line) and len(empty_catches) < 100:
+
+            # Multi-line empty catch block detection
+            for m in EMPTY_CATCH_RE.finditer(text):
+                line_no = text.count("\n", 0, m.start()) + 1
+                line_text = lines[line_no - 1] if 0 < line_no <= len(lines) else ""
+                if "re.compile(" in line_text:
+                    continue
+                if len(empty_catches) < 100:
                     empty_catches.append({
                         "file": f_rel,
-                        "line": i,
-                        "snippet": line.strip()[:140],
+                        "line": line_no,
+                        "snippet": m.group(0).replace("\n", " ").strip()[:140],
                     })
 
     # Detect duplicate verb+path definitions
@@ -318,6 +336,13 @@ def scan_repo(root: Path) -> dict[str, Any]:
             "orphan_event_candidates": len(orphan_events),
             "stub_or_unimplemented_hints": len(stubs),
             "empty_catch_blocks": len(empty_catches),
+            "skipped_oversized_files": skipped_oversized,
+            "truncated": {
+                "routes": max(0, len(routes) - 1500),
+                "models": max(0, len(models) - 500),
+                "duplicate_routes": max(0, len(duplicate_routes) - 100),
+                "orphan_event_candidates": max(0, len(orphan_events) - 100),
+            },
         },
         "stacks": stacks,
         "docs": docs[:50],
@@ -335,6 +360,7 @@ def scan_repo(root: Path) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build compact core/module/addon index for drift-core.")
     parser.add_argument("repo", nargs="?", default=".", help="Path to target repository")
+    parser.add_argument("--exclude", action="append", default=[], help="Directory name to exclude (repeatable)")
     parser.add_argument("--out", default="_audit/core-index.json", help="Output JSON path (relative to repo or absolute)")
     args = parser.parse_args()
 
@@ -342,7 +368,7 @@ def main() -> int:
     if not root.is_dir():
         raise SystemExit(f"Repository path not found: {root}")
 
-    report = scan_repo(root)
+    report = scan_repo(root, excludes=set(args.exclude))
     out_path = Path(args.out)
     if not out_path.is_absolute():
         out_path = root / out_path

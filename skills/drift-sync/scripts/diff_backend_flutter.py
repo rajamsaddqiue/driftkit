@@ -62,6 +62,11 @@ FLUTTER_CALL_PATTERNS = [
     ),
 ]
 
+WEB_CLIENT_CALL_PATTERNS = [
+    re.compile(r"\bfetch\s*\(\s*['\"`](?P<path>/api/[^'\"`]+)['\"`](?:\s*,\s*\{[^}]*\bmethod\s*:\s*['\"](?P<verb>GET|POST|PUT|PATCH|DELETE)['\"])?", re.IGNORECASE),
+    re.compile(r"\b(?:axios|api|http)\.(?P<verb>get|post|put|patch|delete)\s*(?:<[^>]+>)?\s*\(\s*['\"`](?P<path>/[^'\"`]+)['\"`]", re.IGNORECASE),
+]
+
 LARAVEL_PREFIX_RE = re.compile(r"Route::prefix\s*\(\s*['\"]([^'\"]+)['\"]", re.IGNORECASE)
 FLUTTER_FROMJSON_KEY_RE = re.compile(r"\b(?:json|map|data)\s*\??\s*\[\s*['\"]([a-zA-Z0-9_]+)['\"]\s*\]")
 BACKEND_ROLE_RE = re.compile(r"(?:role|permission|can|middleware)\s*[:(]\s*['\"]([a-zA-Z0-9_.:|,-]+)['\"]", re.IGNORECASE)
@@ -69,9 +74,10 @@ FLUTTER_ROLE_RE = re.compile(r"(?:hasRole|hasPermission|canAccess|role\s*==|perm
 MOCK_HINT_RE = re.compile(r"\b(mock|dummy|fakeData|sampleData|placeholderData|TODO.*api|hardcoded|Future\.delayed)\b", re.IGNORECASE)
 
 
-def walk_files(root: Path, exts: set[str]):
+def walk_files(root: Path, exts: set[str], excludes: set[str] | None = None):
+    skip = SKIP_DIRS.union(excludes or set())
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in sorted(dirnames) if d not in SKIP_DIRS]
+        dirnames[:] = [d for d in sorted(dirnames) if d not in skip]
         for fname in sorted(filenames):
             if fname.endswith((".g.dart", ".freezed.dart", ".min.js")):
                 continue
@@ -80,13 +86,54 @@ def walk_files(root: Path, exts: set[str]):
                 yield p
 
 
-def read_text_safe(path: Path, max_bytes: int = 512_000) -> str:
+MAX_FILE_BYTES = 512_000
+def _brace_delta(line: str, in_block_comment: bool = False) -> tuple[int, bool]:
+    """Count net { / } outside quotes, // comments, and single/multi-line /* ... */ comments."""
+    cleaned_parts: list[str] = []
+    i = 0
+    n = len(line)
+    in_quote: str | None = None
+    while i < n:
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "/":
+            break
+        if ch in ("'", '"'):
+            in_quote = ch
+            i += 1
+            continue
+        cleaned_parts.append(ch)
+        i += 1
+    cleaned = "".join(cleaned_parts)
+    return cleaned.count("{") - cleaned.count("}"), in_block_comment
+
+
+def read_text_safe(path: Path, max_bytes: int = MAX_FILE_BYTES) -> tuple[str, bool]:
     try:
         if path.stat().st_size > max_bytes:
-            return ""
-        return path.read_text(encoding="utf-8", errors="ignore")
+            return "", True
+        return path.read_text(encoding="utf-8", errors="ignore"), False
     except OSError:
-        return ""
+        return "", False
 
 
 def normalize_api_path(raw: str) -> str:
@@ -126,8 +173,12 @@ def discover_roots(repo: Path) -> tuple[Path | None, Path | None]:
             continue
         dirnames[:] = [d for d in sorted(dirnames) if d not in SKIP_DIRS]
         if flutter_root is None and "pubspec.yaml" in filenames:
-            text = read_text_safe(cur / "pubspec.yaml")
+            text, _ = read_text_safe(cur / "pubspec.yaml")
             if "flutter:" in text:
+                flutter_root = cur
+        if flutter_root is None and "package.json" in filenames and not (cur / "routes").is_dir():
+            pkg_text, _ = read_text_safe(cur / "package.json")
+            if any(fw in pkg_text for fw in ('"react"', '"next"', '"vue"', '"svelte"', '"react-native"', '"@angular/core"')):
                 flutter_root = cur
         if backend_root is None and (
             "composer.json" in filenames
@@ -140,14 +191,18 @@ def discover_roots(repo: Path) -> tuple[Path | None, Path | None]:
     return backend_root, flutter_root
 
 
-def scan_backend(backend_root: Path, repo_root: Path) -> dict[str, Any]:
+def scan_backend(backend_root: Path, repo_root: Path, excludes: set[str] | None = None) -> dict[str, Any]:
     endpoints: list[dict[str, Any]] = []
     roles: set[str] = set()
+    skipped_oversized = 0
     exts = {".php", ".py", ".js", ".ts", ".go", ".rb"}
 
-    for fpath in walk_files(backend_root, exts):
+    for fpath in walk_files(backend_root, exts, excludes=excludes):
         f_rel = fpath.relative_to(repo_root).as_posix()
-        text = read_text_safe(fpath)
+        text, was_oversized = read_text_safe(fpath)
+        if was_oversized:
+            skipped_oversized += 1
+            continue
         if not text:
             continue
         lines = text.splitlines()
@@ -155,6 +210,7 @@ def scan_backend(backend_root: Path, repo_root: Path) -> dict[str, Any]:
         is_route_like = "route" in f_rel.lower() or fpath.suffix.lower() in {".py", ".js", ".ts", ".jsx", ".tsx", ".go"}
         prefix_stack: list[tuple[str, int]] = []
         brace_depth = 0
+        in_block_comment = False
         if is_route_like:
             for i, line in enumerate(lines, start=1):
                 pm = LARAVEL_PREFIX_RE.search(line)
@@ -180,7 +236,8 @@ def scan_backend(backend_root: Path, repo_root: Path) -> dict[str, Any]:
                             "file": f_rel,
                             "line": i,
                         })
-                brace_depth += line.count("{") - line.count("}")
+                delta, in_block_comment = _brace_delta(line, in_block_comment)
+                brace_depth += delta
                 while prefix_stack and brace_depth <= prefix_stack[-1][1]:
                     prefix_stack.pop()
 
@@ -193,25 +250,33 @@ def scan_backend(backend_root: Path, repo_root: Path) -> dict[str, Any]:
         "root": backend_root.relative_to(repo_root).as_posix() or ".",
         "endpoints": endpoints,
         "role_tokens": sorted(roles)[:150],
+        "skipped_oversized_files": skipped_oversized,
     }
 
 
-def scan_flutter(flutter_root: Path, repo_root: Path) -> dict[str, Any]:
+def scan_flutter(flutter_root: Path, repo_root: Path, excludes: set[str] | None = None) -> dict[str, Any]:
     calls: list[dict[str, Any]] = []
     json_keys: dict[str, list[str]] = defaultdict(list)
     roles: set[str] = set()
     mock_hints: list[dict[str, Any]] = []
+    skipped_oversized = 0
 
-    lib_dir = flutter_root / "lib" if (flutter_root / "lib").is_dir() else flutter_root
-    for fpath in walk_files(lib_dir, {".dart"}):
+    lib_dir = flutter_root / "lib" if (flutter_root / "lib").is_dir() else (flutter_root / "src" if (flutter_root / "src").is_dir() else flutter_root)
+    is_flutter = (flutter_root / "pubspec.yaml").is_file()
+    client_exts = {".dart"} if is_flutter else {".js", ".ts", ".jsx", ".tsx", ".vue", ".svelte"}
+    active_patterns = FLUTTER_CALL_PATTERNS if is_flutter else WEB_CLIENT_CALL_PATTERNS
+    for fpath in walk_files(lib_dir, client_exts, excludes=excludes):
         f_rel = fpath.relative_to(repo_root).as_posix()
-        text = read_text_safe(fpath)
+        text, was_oversized = read_text_safe(fpath)
+        if was_oversized:
+            skipped_oversized += 1
+            continue
         if not text:
             continue
         lines = text.splitlines()
 
         for i, line in enumerate(lines, start=1):
-            for pat in FLUTTER_CALL_PATTERNS:
+            for pat in active_patterns:
                 for m in pat.finditer(line):
                     verb = m.groupdict().get("verb") or "GET"
                     raw = m.group("path")
@@ -251,6 +316,8 @@ def scan_flutter(flutter_root: Path, repo_root: Path) -> dict[str, Any]:
         "fromjson_keys": dict(sorted(json_keys.items())[:300]),
         "role_tokens": sorted(roles)[:150],
         "mock_hints": mock_hints[:120],
+        "mock_hints_total": len(mock_hints),
+        "skipped_oversized_files": skipped_oversized,
     }
 
 
@@ -322,11 +389,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Compare Backend API routes against Flutter API calls and RBAC.")
     parser.add_argument("repo", nargs="?", default=".", help="Repository root path")
     parser.add_argument("--backend", default="", help="Optional explicit backend subdir/path")
-    parser.add_argument("--flutter", default="", help="Optional explicit Flutter subdir/path")
+    parser.add_argument("--flutter", "--client", dest="flutter", default="", help="Optional explicit Flutter or Web/RN client subdir/path")
+    parser.add_argument("--exclude", action="append", default=[], help="Directory name to exclude (repeatable)")
     parser.add_argument("--out", default="_audit/sync-index.json", help="Output JSON path")
     args = parser.parse_args()
 
     repo = Path(args.repo).resolve()
+    excludes = set(args.exclude)
     auto_be, auto_fl = discover_roots(repo)
     be_root = (repo / args.backend).resolve() if args.backend else auto_be
     fl_root = (repo / args.flutter).resolve() if args.flutter else auto_fl
@@ -338,11 +407,21 @@ def main() -> int:
         "flutter_root": str(fl_root) if fl_root else None,
     }
 
-    be_data = scan_backend(be_root, repo) if be_root and be_root.is_dir() else {"endpoints": [], "role_tokens": []}
-    fl_data = scan_flutter(fl_root, repo) if fl_root and fl_root.is_dir() else {"calls": [], "role_tokens": [], "mock_hints": [], "fromjson_keys": {}, "fromjson_keys_count": 0}
+    be_data = scan_backend(be_root, repo, excludes=excludes) if be_root and be_root.is_dir() else {"endpoints": [], "role_tokens": [], "skipped_oversized_files": 0}
+    fl_data = scan_flutter(fl_root, repo, excludes=excludes) if fl_root and fl_root.is_dir() else {"calls": [], "role_tokens": [], "mock_hints": [], "mock_hints_total": 0, "fromjson_keys": {}, "fromjson_keys_count": 0, "skipped_oversized_files": 0}
     diff = diff_endpoints(be_data["endpoints"], fl_data["calls"])
 
+    if not be_root and not fl_root:
+        status = "ROOTS_NOT_FOUND"
+    elif not be_root:
+        status = "MISSING_BACKEND"
+    elif not fl_root:
+        status = "MISSING_FLUTTER"
+    else:
+        status = "OK"
+
     report["summary"] = {
+        "status": status,
         "backend_endpoints_raw": len(be_data["endpoints"]),
         "flutter_calls_raw": len(fl_data["calls"]),
         "matched": len(diff["matched"]),
@@ -350,9 +429,10 @@ def main() -> int:
         "flutter_only": len(diff["flutter_only"]),
         "backend_only": len(diff["backend_only"]),
         "flutter_fromjson_keys": fl_data["fromjson_keys_count"],
-        "flutter_mock_hints": len(fl_data["mock_hints"]),
+        "flutter_mock_hints": fl_data["mock_hints_total"],
         "backend_role_tokens": len(be_data["role_tokens"]),
         "flutter_role_tokens": len(fl_data["role_tokens"]),
+        "skipped_oversized_files": be_data["skipped_oversized_files"] + fl_data["skipped_oversized_files"],
     }
     report["diff"] = {
         "verb_mismatches": diff["verb_mismatches"][:150],

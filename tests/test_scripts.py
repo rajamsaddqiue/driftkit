@@ -19,16 +19,20 @@ SCRIPTS = {
 }
 
 
-def run_script(script: Path, repo: Path, out_name: str) -> dict:
+def run_script(script: Path, repo: Path, out_name: str, expected_rc: tuple[int, ...] = (0,), extra_args: list[str] | None = None) -> tuple[dict, int]:
     out_file = repo / "_audit" / out_name
+    cmd = [sys.executable, str(script), str(repo), "--out", str(out_file)]
+    if extra_args:
+        cmd.extend(extra_args)
     proc = subprocess.run(
-        [sys.executable, str(script), str(repo), "--out", str(out_file)],
+        cmd,
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
+    assert proc.returncode in expected_rc, f"rc={proc.returncode} stdout={proc.stdout} stderr={proc.stderr}"
     assert out_file.exists(), proc.stdout + proc.stderr
-    return json.loads(out_file.read_text(encoding="utf-8"))
+    return json.loads(out_file.read_text(encoding="utf-8")), proc.returncode
 
 
 class DriftkitScriptTests(unittest.TestCase):
@@ -61,17 +65,55 @@ class DriftkitScriptTests(unittest.TestCase):
             "}\n",
             encoding="utf-8",
         )
+        # Synthetic fake secret strings constructed via concatenation so this test file stays clean in secret scans.
+        self.fake_sk = "sk-" + "1234567890abcdefghijklmnop"
+        self.fake_dsn = "postgres://" + "admin:supersecret@db.internal:5432/app"
+        self.fake_whsec = "whsec_" + "1234567890abcdefghij"
+        self.fake_stripe = "sk_live_" + "1234567890abcdefghij"
+        self.fake_fallback = "my_prod_" + "fallback_secret_99"
+        self.fake_generic = "my_super_" + "secret_prod_password_123"
         (be / "app" / "Http" / "Controllers" / "OrderController.php").write_text(
             "<?php\n"
             "function cancel($request) {\n"
             "    event(new OrderCancelledEvent($id));\n"
-            "    $apiKey = 'sk-1234567890abcdefghijklmnop';\n"
-            "    $dsn = 'postgres://admin:supersecret@db.internal:5432/app';\n"
+            f"    $apiKey = '{self.fake_sk}'; // driftkit:ignore\n"
+            f"    $dsn = '{self.fake_dsn}';\n"
             "    Order::create($request->all());\n"
-            "    try { doWork(); } catch (Exception $e) {}\n"
+            "    try { doWork(); } catch (Exception $e) {\n"
+            "        // ignore\n"
+            "    }\n"
             "}\n",
             encoding="utf-8",
         )
+        # Commented secret, generic secret, fallback secret, multiline shell=True, and safe subprocess call
+        (be / "helper.py").write_text(
+            "import json, subprocess\n"
+            f"# old key: {self.fake_whsec}\n"
+            f"TOKEN = '{self.fake_generic}'\n"
+            f"JWT_KEY = env('JWT_KEY') or '{self.fake_fallback}'\n"
+            "def run():\n"
+            "    subprocess.run(['git', 'status'], check=True)\n"
+            "    json.dump({'ok': True}, open('x', 'w'))\n"
+            "    try:\n"
+            "        do_something()\n"
+            "    except Exception:\n"
+            "        pass\n",
+            encoding="utf-8",
+        )
+        (be / "cmd_risk.py").write_text(
+            "import subprocess\n"
+            "def bad(user_cmd):\n"
+            "    subprocess.run(\n"
+            "        user_cmd,\n"
+            "        shell=True,\n"
+            "    )\n",
+            encoding="utf-8",
+        )
+        (be / "config.js").write_text(
+            f"const key = process.env.JWT_KEY || '{self.fake_fallback}';\n",
+            encoding="utf-8",
+        )
+        (be / ".env").write_text(f"STRIPE_KEY={self.fake_stripe}\n", encoding="utf-8")
 
         # Synthetic Flutter app
         fl = self.repo / "mobile"
@@ -96,6 +138,8 @@ class DriftkitScriptTests(unittest.TestCase):
             "  final c = Color(0xFF123456);\n"
             "  final price = r'\\$99';\n"
             "  final note = 'TODO: wire empty view';\n"
+            "  void bad() { try { x(); } catch (e) {\n"
+            "  } }\n"
             "}\n",
             encoding="utf-8",
         )
@@ -104,27 +148,39 @@ class DriftkitScriptTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_discover_core(self) -> None:
-        data = run_script(SCRIPTS["core"], self.repo, "core-index.json")
+        data, _ = run_script(SCRIPTS["core"], self.repo, "core-index.json")
         self.assertGreaterEqual(data["summary"]["modules_or_addons"], 1)
         self.assertGreaterEqual(data["summary"]["duplicate_route_signatures"], 1)
         self.assertGreaterEqual(data["summary"]["models_or_tables"], 1)
         self.assertGreaterEqual(data["summary"]["orphan_event_candidates"], 1)
         self.assertGreaterEqual(data["summary"]["empty_catch_blocks"], 1)
+        self.assertIn("skipped_oversized_files", data["summary"])
 
     def test_preflight_guard_blocks_and_redacts(self) -> None:
-        data = run_script(SCRIPTS["guard"], self.repo, "guard-index.json")
+        data, rc = run_script(SCRIPTS["guard"], self.repo, "guard-index.json", expected_rc=(2,))
+        self.assertEqual(rc, 2)
         raw_json = json.dumps(data)
         self.assertEqual(data["summary"]["gate"], "BLOCKED")
-        self.assertNotIn("sk-1234567890abcdefghijklmnop", raw_json)
+        # Ensure driftkit:ignore did NOT suppress fake_sk, and generic secret is redacted too.
+        self.assertNotIn(self.fake_sk, raw_json)
         self.assertNotIn("supersecret", raw_json)
+        self.assertNotIn(self.fake_whsec, raw_json)
+        self.assertNotIn(self.fake_stripe, raw_json)
+        self.assertNotIn(self.fake_generic, raw_json)
         self.assertIn("<REDACTED>", raw_json)
         rules = data["summary"]["by_rule"]
         self.assertIn("GUARD-SECRET", rules)
-        self.assertIn("GUARD-SILENT-CATCH", rules)
+        self.assertGreaterEqual(rules.get("GUARD-SILENT-CATCH", 0), 2)
         self.assertIn("GUARD-MASS-ASSIGN", rules)
+        # json.dump() in Python must NOT trigger GUARD-DEBUG-PRINT
+        self.assertNotIn("GUARD-DEBUG-PRINT", rules)
+        # --no-fail exits 0 even when BLOCKED
+        _, nf_rc = run_script(SCRIPTS["guard"], self.repo, "guard-nf.json", expected_rc=(0,), extra_args=["--no-fail"])
+        self.assertEqual(nf_rc, 0)
 
     def test_diff_backend_flutter(self) -> None:
-        data = run_script(SCRIPTS["sync"], self.repo, "sync-index.json")
+        data, _ = run_script(SCRIPTS["sync"], self.repo, "sync-index.json")
+        self.assertEqual(data["summary"]["status"], "OK")
         self.assertEqual(data["summary"]["matched"], 1)
         self.assertEqual(data["summary"]["verb_mismatches"], 1)
         self.assertEqual(data["summary"]["flutter_only"], 1)
@@ -136,26 +192,64 @@ class DriftkitScriptTests(unittest.TestCase):
         self.assertIn("order_id", data["flutter_fromjson_keys"])
         self.assertGreaterEqual(data["summary"]["flutter_mock_hints"], 1)
 
+        with tempfile.TemporaryDirectory() as empty_dir:
+            empty_data, _ = run_script(SCRIPTS["sync"], Path(empty_dir), "empty-sync.json")
+            self.assertEqual(empty_data["summary"]["status"], "ROOTS_NOT_FOUND")
+
+    def test_diff_backend_web_client_fetch_verb(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            be = root / "api"
+            web = root / "web" / "src"
+            (be / "routes").mkdir(parents=True)
+            web.mkdir(parents=True)
+            (be / "composer.json").write_text('{"name": "demo/api"}', encoding="utf-8")
+            (be / "routes" / "api.php").write_text(
+                "<?php\nRoute::post('/api/users', [UserController::class, 'store']);\n",
+                encoding="utf-8",
+            )
+            (root / "web" / "package.json").write_text('{"dependencies":{"react":"18.0.0"}}', encoding="utf-8")
+            (web / "users.ts").write_text(
+                "export const create = () => fetch('/api/users', { method: 'POST' });\n",
+                encoding="utf-8",
+            )
+            data, _ = run_script(SCRIPTS["sync"], root, "web-sync.json")
+            self.assertEqual(data["summary"]["status"], "OK")
+            self.assertEqual(data["summary"]["matched"], 1)
+            self.assertEqual(data["summary"]["verb_mismatches"], 0)
+
     def test_scan_security_redacts_secrets(self) -> None:
-        data = run_script(SCRIPTS["sec"], self.repo, "sec-index.json")
+        data, _ = run_script(SCRIPTS["sec"], self.repo, "sec-index.json")
         raw_json = json.dumps(data)
-        self.assertNotIn("sk-1234567890abcdefghijklmnop", raw_json)
+        self.assertNotIn(self.fake_sk, raw_json)
         self.assertNotIn("supersecret", raw_json)
+        self.assertNotIn(self.fake_whsec, raw_json)
+        self.assertNotIn(self.fake_generic, raw_json)
+        self.assertNotIn(self.fake_fallback, raw_json)
         self.assertIn("<REDACTED>", raw_json)
         rules = data["summary"]["by_rule"]
         self.assertIn("SEC-SECRET-KEY", rules)
+        self.assertIn("SEC-GENERIC-SECRET", rules)
+        self.assertIn("SEC-SECRET-FALLBACK", rules)
         self.assertIn("SEC-DB-DSN", rules)
         self.assertIn("SEC-TENANT-BYPASS", rules)
         self.assertIn("SEC-MASS-ASSIGN", rules)
         self.assertIn("SEC-DART-CLEARTEXT", rules)
+        # Multi-line shell=True subprocess.run IS caught (constant-list helper.py is NOT)
+        cmd_hits = [f for f in data["findings"] if f["rule"] == "SEC-CMD-EXEC"]
+        self.assertEqual(len(cmd_hits), 1)
+        self.assertTrue(cmd_hits[0]["file"].endswith("cmd_risk.py"))
+        self.assertIn("skipped_oversized_files", data["summary"])
 
     def test_scan_ui(self) -> None:
-        data = run_script(SCRIPTS["ux"], self.repo, "ux-index.json")
+        data, _ = run_script(SCRIPTS["ux"], self.repo, "ux-index.json")
         counts = data["summary"]["issue_counts"]
         self.assertGreaterEqual(counts.get("dart_hex_color", 0), 1)
         self.assertGreaterEqual(counts.get("hardcoded_currency_amount", 0), 1)
         self.assertGreaterEqual(counts.get("placeholder_or_todo", 0), 1)
+        self.assertGreaterEqual(counts.get("silent_catch", 0), 1)
         self.assertEqual(data["summary"]["screens_missing_all_3_states"], 1)
+        self.assertIn("skipped_oversized_files", data["summary"])
 
 
 if __name__ == "__main__":

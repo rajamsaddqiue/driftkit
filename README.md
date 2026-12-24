@@ -31,7 +31,7 @@ python install.py --target ~/.gemini/config/skills
 python install.py --target ~/.claude/skills
 ```
 
-Use `--force` to overwrite previously installed skill folders.
+Use `--force` to overwrite previously installed skill folders (re-run `install.py --force` after updating this repo, since `shared/*.md` files are copied into each skill's `references/` directory).
 
 ## Standalone CLI Usage (Works Even Without an AI Agent)
 
@@ -49,6 +49,13 @@ Use `drift-guard` before and after every build/fix/refactor pass.
 See [PROMPTS.md](PROMPTS.md) for copy-paste prompts covering every skill, strict-mode prefix, pre-release audit, fix-one-ID loop, and low-token session resume.
 
 Always add `_audit/` to your target repository's `.gitignore` before committing.
+
+## Known Limits (Be Honest)
+
+- **`drift-guard` exit codes & pre-commit hook**: `preflight_guard.py` exits `2` when `gate=BLOCKED` (`CRITICAL`/`HIGH` findings); pass `--no-fail` for audit-only runs. It combines **stdlib Python AST checks** (`ast.parse` for silent `except` and `subprocess(..., shell=True)`) with regex triage, and lists locally installed real analyzers (`recommended_analyzers`: `ruff`, `mypy`, `tsc`, `eslint`, `phpstan`, `flutter`, `semgrep`, `gitleaks`). For enforcement outside LLM context, copy `shared/hooks/pre-commit.sh` into `.git/hooks/pre-commit`.
+- **`drift-sync` scope**: Auto-detects **REST Backend ↔ Flutter** (`pubspec.yaml`) and **Web/RN clients** (`package.json` with React, Next.js, Vue, Svelte, Angular, or React Native; use `--client <dir>` if needed). GraphQL, tRPC, and native Swift/Kotlin clients are not auto-detected yet.
+- **Static limits**: Scanners track `skipped_oversized_files` (>512 KB), `skipped_gitignored_env`, and truncation counts in JSON `summary`. Static triage still cannot prove runtime authorization/IDOR or concurrency safety without real integration tests.
+- **Inline ignore**: Append `driftkit:ignore` on a line to suppress non-secret code hits in `drift-guard` (never suppresses secret/private-key rules).
 
 ## Run Tests
 

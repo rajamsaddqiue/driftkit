@@ -31,7 +31,7 @@ SKIP_DIRS = {
     "test",
 }
 
-UI_EXTS = {".dart", ".php", ".html", ".vue", ".jsx", ".tsx", ".css", ".scss"}
+UI_EXTS = {".dart", ".php", ".html", ".vue", ".jsx", ".tsx", ".css", ".scss", ".svelte", ".astro", ".twig"}
 
 THEME_FILE_HINT = re.compile(r"(theme|colors?|tokens?|styles?|palette)", re.IGNORECASE)
 SCREEN_FILE_HINT = re.compile(r"(screen|page|view|blade\.php)$", re.IGNORECASE)
@@ -39,7 +39,7 @@ SCREEN_FILE_HINT = re.compile(r"(screen|page|view|blade\.php)$", re.IGNORECASE)
 DART_HEX_RE = re.compile(r"Color\s*\(\s*0x[0-9A-Fa-f]{8}\s*\)")
 DART_FIXED_COLOR_RE = re.compile(r"\bColors\.(?:white|black|grey|red|blue|green|orange|purple|yellow)\b")
 WEB_HEX_RE = re.compile(r"(?<![&\w])#[0-9A-Fa-f]{3,8}\b")
-PLACEHOLDER_RE = re.compile(r"(lorem ipsum|example\.com|test@test|john doe|123-456-7890|\bTODO:|\bFIXME:)", re.IGNORECASE)
+PLACEHOLDER_RE = re.compile(r"(lorem ipsum|example\.(?:com|org)|test@test|foo@bar\.com|john doe|123-456-7890|000-000-0000|coming soon|\bTBD\b|\bTODO:|\bFIXME:)", re.IGNORECASE)
 HARDCODE_CURRENCY_RE = re.compile(r"(['\"])(\\\$|\$|€|£|₹|Rs\.?\s*)\d")
 DART_ICON_BTN_RE = re.compile(r"IconButton\s*\(")
 TOOLTIP_RE = re.compile(r"(tooltip:|semanticLabel:|Semantics\()")
@@ -47,19 +47,26 @@ TOOLTIP_RE = re.compile(r"(tooltip:|semanticLabel:|Semantics\()")
 LOADING_HINT = re.compile(r"(isLoading|CircularProgressIndicator|Shimmer|skeleton|AsyncValue\.loading|loading\s*\?)", re.IGNORECASE)
 EMPTY_HINT = re.compile(r"(isEmpty|no\s+(?:data|items|results|records|orders|products)|EmptyState|empty_state)", re.IGNORECASE)
 ERROR_HINT = re.compile(r"(hasError|errorMessage|Retry|onError|AsyncValue\.error)", re.IGNORECASE)
-SILENT_CATCH_RE = re.compile(r"\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}")
+SILENT_CATCH_RE = re.compile(
+    r"\b(?:catch\s*(?:\([^)]*\))?|on\s+[A-Z][A-Za-z0-9_<>]*)\s*\{\s*(?://[^\n]*)?\s*\}"
+)
 FAKE_DELAY_RE = re.compile(r"\bFuture\.delayed\s*\(")
 
 
-def scan_repo(repo: Path) -> dict[str, Any]:
+def scan_repo(repo: Path, excludes: set[str] | None = None) -> dict[str, Any]:
+    extra_excludes = excludes or set()
     counts: Counter[str] = Counter()
     hits: list[dict[str, Any]] = []
     screen_checks: list[dict[str, Any]] = []
     theme_files: list[str] = []
     files_scanned = 0
+    skipped_oversized = 0
+    hits_truncated = 0
+    max_file_bytes = 512_000
+    max_hits = 500
 
     for dirpath, dirnames, filenames in os.walk(repo):
-        dirnames[:] = [d for d in sorted(dirnames) if d not in SKIP_DIRS]
+        dirnames[:] = [d for d in sorted(dirnames) if d not in SKIP_DIRS and d not in extra_excludes]
         for fname in sorted(filenames):
             fpath = Path(dirpath) / fname
             ext = fpath.suffix.lower()
@@ -72,7 +79,8 @@ def scan_repo(repo: Path) -> dict[str, Any]:
                 continue
 
             try:
-                if fpath.stat().st_size > 512_000:
+                if fpath.stat().st_size > max_file_bytes:
+                    skipped_oversized += 1
                     continue
                 text = fpath.read_text(encoding="utf-8", errors="ignore")
             except OSError:
@@ -120,20 +128,33 @@ def scan_repo(repo: Path) -> dict[str, Any]:
                 if HARDCODE_CURRENCY_RE.search(line):
                     counts["hardcoded_currency_amount"] += 1
                     file_counts["hardcoded_currency_amount"] += 1
-                    if len(hits) < 500:
+                    if len(hits) < max_hits:
                         hits.append({"type": "hardcoded_currency_amount", "file": f_rel, "line": i, "snippet": stripped[:140]})
-
-                if SILENT_CATCH_RE.search(line):
-                    counts["silent_catch"] += 1
-                    file_counts["silent_catch"] += 1
-                    if len(hits) < 500:
-                        hits.append({"type": "silent_catch", "file": f_rel, "line": i, "snippet": stripped[:140]})
+                    else:
+                        hits_truncated += 1
 
                 if ext == ".dart" and FAKE_DELAY_RE.search(line):
                     counts["fake_delay_hint"] += 1
                     file_counts["fake_delay_hint"] += 1
-                    if len(hits) < 500:
+                    if len(hits) < max_hits:
                         hits.append({"type": "fake_delay_hint", "file": f_rel, "line": i, "snippet": stripped[:140]})
+                    else:
+                        hits_truncated += 1
+
+            # Multi-line silent catch block detection
+            for m in SILENT_CATCH_RE.finditer(text):
+                line_no = text.count("\n", 0, m.start()) + 1
+                counts["silent_catch"] += 1
+                file_counts["silent_catch"] += 1
+                if len(hits) < max_hits:
+                    hits.append({
+                        "type": "silent_catch",
+                        "file": f_rel,
+                        "line": line_no,
+                        "snippet": m.group(0).replace("\n", " ").strip()[:140],
+                    })
+                else:
+                    hits_truncated += 1
 
             if SCREEN_FILE_HINT.search(fname) or ("screens/" in f_rel.lower() or "pages/" in f_rel.lower()):
                 has_loading = bool(LOADING_HINT.search(text))
@@ -158,6 +179,8 @@ def scan_repo(repo: Path) -> dict[str, Any]:
         "repo_root": str(repo),
         "summary": {
             "ui_files_scanned": files_scanned,
+            "skipped_oversized_files": skipped_oversized,
+            "hits_truncated": hits_truncated,
             "theme_files_detected": len(theme_files),
             "screens_profiled": len(screen_checks),
             "issue_counts": dict(counts),
@@ -172,6 +195,7 @@ def scan_repo(repo: Path) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Scan UI/UX files for hardcodes, theme drift, and missing states.")
     parser.add_argument("repo", nargs="?", default=".", help="Repository root path")
+    parser.add_argument("--exclude", action="append", default=[], help="Directory name to exclude (repeatable)")
     parser.add_argument("--out", default="_audit/ux-index.json", help="Output JSON path")
     args = parser.parse_args()
 
@@ -179,7 +203,7 @@ def main() -> int:
     if not repo.is_dir():
         raise SystemExit(f"Repository path not found: {repo}")
 
-    report = scan_repo(repo)
+    report = scan_repo(repo, excludes=set(args.exclude))
     out_path = Path(args.out)
     if not out_path.is_absolute():
         out_path = repo / out_path
