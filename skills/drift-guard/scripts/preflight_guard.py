@@ -320,7 +320,83 @@ def _record(
         truncated_ref[0] += 1
 
 
-def scan_repo(repo: Path, changed_only: bool = False, staged_only: bool = False, excludes: set[str] | None = None) -> dict[str, Any]:
+def _run_external_analyzers(repo: Path, tools: list[str]) -> list[dict[str, Any]]:
+    """Run installed real AST/type/security analyzers safely (shell=False, bounded output)."""
+    cmd_map: dict[str, list[str]] = {
+        "ruff": ["ruff", "check", "--output-format", "json", "."],
+        "mypy": ["mypy", "--no-error-summary", "."],
+        "tsc": ["tsc", "--noEmit"],
+        "eslint": ["eslint", "-f", "json", "."],
+        "phpstan": ["phpstan", "analyse", "--error-format=json", "--no-progress"],
+        "flutter": ["flutter", "analyze", "--no-pub"],
+        "gitleaks": ["gitleaks", "detect", "--source", ".", "--no-git", "--report-format", "json", "--report-path", "-"],
+        "semgrep": ["semgrep", "--config", "auto", "--json", "--quiet", "."],
+    }
+    results: list[dict[str, Any]] = []
+    for tool in tools:
+        cmd = cmd_map.get(tool)
+        if not cmd:
+            continue
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            results.append({
+                "tool": tool,
+                "command": " ".join(cmd),
+                "status": "error",
+                "exit_code": None,
+                "findings_count": None,
+                "sample": [f"{type(exc).__name__}: {exc}"[:160]],
+            })
+            continue
+
+        raw_out = (proc.stdout or "").strip()
+        raw_err = (proc.stderr or "").strip()
+        findings_count: int | None = None
+        sample: list[str] = []
+        parse_note: str | None = None
+        if tool in {"ruff", "eslint", "gitleaks", "semgrep", "phpstan"} and raw_out:
+            try:
+                parsed = json.loads(raw_out)
+                if isinstance(parsed, list):
+                    findings_count = len(parsed)
+                    for item in parsed[:10]:
+                        sample.append(redact(json.dumps(item, ensure_ascii=False)))
+                elif isinstance(parsed, dict):
+                    if "results" in parsed and isinstance(parsed["results"], list):
+                        findings_count = len(parsed["results"])
+                        sample = [redact(json.dumps(x, ensure_ascii=False)) for x in parsed["results"][:10]]
+                    elif "totals" in parsed and isinstance(parsed["totals"], dict):
+                        findings_count = int(parsed["totals"].get("file_errors", 0))
+                        sample = [redact(json.dumps(parsed["totals"], ensure_ascii=False))]
+            except json.JSONDecodeError as exc:
+                parse_note = f"json_parse_error: {exc.msg}"
+        if not sample:
+            text_lines = (raw_out or raw_err).splitlines()
+            sample = [redact(ln) for ln in text_lines[:10]]
+        status = "clean" if proc.returncode == 0 else "findings"
+        if status == "clean" and findings_count:
+            status = "findings"
+        results.append({
+            "tool": tool,
+            "command": " ".join(cmd),
+            "status": status,
+            "exit_code": proc.returncode,
+            "findings_count": findings_count,
+            "parse_note": parse_note,
+            "sample": sample,
+        })
+    return results
+
+
+def scan_repo(repo: Path, changed_only: bool = False, staged_only: bool = False, excludes: set[str] | None = None, run_analyzers: bool = False) -> dict[str, Any]:
     files, mode, mode_note = iter_files(repo, changed_only, staged_only=staged_only)
     extra_excludes = excludes or set()
     findings: list[dict[str, Any]] = []
@@ -457,6 +533,11 @@ def scan_repo(repo: Path, changed_only: bool = False, staged_only: bool = False,
         blocked_reasons.append("high_or_critical_findings")
     if skipped_oversized > 0:
         blocked_reasons.append(f"skipped_oversized_files={skipped_oversized}")
+    recommended = _detect_external_analyzers(repo, saw_py)
+    external_results = _run_external_analyzers(repo, recommended) if run_analyzers else []
+    for res in external_results:
+        if res["status"] == "findings":
+            blocked_reasons.append(f"external_analyzer_findings:{res['tool']}")
     gate = "BLOCKED" if blocked_reasons else "PASS"
 
     return {
@@ -475,9 +556,11 @@ def scan_repo(repo: Path, changed_only: bool = False, staged_only: bool = False,
             "by_rule": dict(rule_counts.most_common()),
             "gate": gate,
             "blocked_reasons": blocked_reasons,
-            "recommended_analyzers": _detect_external_analyzers(repo, saw_py),
-            "note": "Combines stdlib Python AST + regex triage. Pair with recommended_analyzers and real runtime tests.",
+            "recommended_analyzers": recommended,
+            "external_analyzers_run": len(external_results),
+            "note": "Combines stdlib Python AST + regex triage. Pass --run-analyzers to execute installed compiler/AST/secret engines.",
         },
+        "external_analyzers": external_results,
         "findings": findings,
     }
 
@@ -487,6 +570,7 @@ def main() -> int:
     parser.add_argument("repo", nargs="?", default=".", help="Repository root path")
     parser.add_argument("--changed", action="store_true", help="Scan only git-changed/untracked files")
     parser.add_argument("--staged", action="store_true", help="Scan only git-staged files (ideal for pre-commit hooks)")
+    parser.add_argument("--run-analyzers", action="store_true", help="Execute locally installed real analyzers (ruff, mypy, tsc, eslint, phpstan, flutter, gitleaks, semgrep)")
     parser.add_argument("--exclude", action="append", default=[], help="Directory name to exclude (repeatable)")
     parser.add_argument("--no-fail", action="store_true", help="Always exit 0 even when gate is BLOCKED (audit-only mode)")
     parser.add_argument("--out", default="_audit/guard-index.json", help="Output JSON path")
@@ -496,7 +580,7 @@ def main() -> int:
     if not repo.is_dir():
         raise SystemExit(f"Repository path not found: {repo}")
 
-    report = scan_repo(repo, changed_only=args.changed, staged_only=args.staged, excludes=set(args.exclude))
+    report = scan_repo(repo, changed_only=args.changed, staged_only=args.staged, excludes=set(args.exclude), run_analyzers=args.run_analyzers)
     out_path = Path(args.out)
     if not out_path.is_absolute():
         out_path = repo / out_path

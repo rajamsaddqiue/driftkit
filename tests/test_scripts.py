@@ -177,6 +177,14 @@ class DriftkitScriptTests(unittest.TestCase):
         # --no-fail exits 0 even when BLOCKED
         _, nf_rc = run_script(SCRIPTS["guard"], self.repo, "guard-nf.json", expected_rc=(0,), extra_args=["--no-fail"])
         self.assertEqual(nf_rc, 0)
+        # --run-analyzers populates structured external_analyzers metadata safely
+        ra_data, _ = run_script(SCRIPTS["guard"], self.repo, "guard-ra.json", expected_rc=(0,), extra_args=["--no-fail", "--run-analyzers"])
+        self.assertIn("external_analyzers", ra_data)
+        self.assertEqual(ra_data["summary"]["external_analyzers_run"], len(ra_data["external_analyzers"]))
+        for entry in ra_data["external_analyzers"]:
+            self.assertIn(entry["status"], {"clean", "findings", "error"})
+            self.assertIn("tool", entry)
+            self.assertIn("command", entry)
 
     def test_diff_backend_flutter(self) -> None:
         data, _ = run_script(SCRIPTS["sync"], self.repo, "sync-index.json")
