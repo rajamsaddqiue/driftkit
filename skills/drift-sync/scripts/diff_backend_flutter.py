@@ -490,11 +490,112 @@ def diff_endpoints(be_eps: list[dict[str, Any]], fl_calls: list[dict[str, Any]])
     }
 
 
+def _discover_openapi_spec(repo: Path, be_root: Path | None, explicit: str) -> Path | None:
+    if explicit:
+        p = Path(explicit)
+        if not p.is_absolute():
+            p = repo / p
+        return p.resolve() if p.is_file() else None
+    search_roots = [r for r in (be_root, repo) if r and r.is_dir()]
+    names = ("openapi.json", "swagger.json")
+    for sroot in search_roots:
+        for name in names:
+            direct = sroot / name
+            if direct.is_file():
+                return direct
+        for sub in sorted(sroot.iterdir()):
+            if sub.is_dir() and sub.name not in SKIP_DIRS:
+                for name in names:
+                    cand = sub / name
+                    if cand.is_file():
+                        return cand
+    return None
+
+
+def _collect_schema_keys(schema: Any, root_spec: dict[str, Any], out: set[str], seen_refs: set[str], depth: int = 0) -> None:
+    if not isinstance(schema, dict) or depth > 6:
+        return
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/"):
+        if ref in seen_refs:
+            return
+        seen_refs.add(ref)
+        target: Any = root_spec
+        for part in ref[2:].split("/"):
+            if isinstance(target, dict) and part in target:
+                target = target[part]
+            else:
+                return
+        _collect_schema_keys(target, root_spec, out, seen_refs, depth + 1)
+        return
+    for combiner in ("allOf", "oneOf", "anyOf"):
+        items = schema.get(combiner)
+        if isinstance(items, list):
+            for sub in items:
+                _collect_schema_keys(sub, root_spec, out, seen_refs, depth + 1)
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        for k, v in props.items():
+            out.add(str(k))
+            if k in {"data", "items", "results", "meta"} and isinstance(v, dict):
+                _collect_schema_keys(v, root_spec, out, seen_refs, depth + 1)
+    items_schema = schema.get("items")
+    if isinstance(items_schema, dict):
+        _collect_schema_keys(items_schema, root_spec, out, seen_refs, depth + 1)
+
+
+def _load_openapi_ground_truth(spec_path: Path, repo_root: Path) -> tuple[list[dict[str, Any]], set[str], str | None]:
+    try:
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [], set(), f"failed to parse OpenAPI spec: {exc}"
+    if not isinstance(spec, dict) or not isinstance(spec.get("paths"), dict):
+        return [], set(), "OpenAPI JSON missing top-level 'paths' object"
+    try:
+        rel_spec = spec_path.relative_to(repo_root).as_posix()
+    except ValueError:
+        rel_spec = str(spec_path)
+    endpoints: list[dict[str, Any]] = []
+    response_keys: set[str] = set()
+    verbs = {"get", "post", "put", "patch", "delete", "options", "head"}
+    for raw_path, path_item in spec["paths"].items():
+        if not isinstance(path_item, dict):
+            continue
+        for method, op in path_item.items():
+            if method.lower() not in verbs or not isinstance(op, dict):
+                continue
+            endpoints.append({
+                "verb": method.upper(),
+                "raw_path": str(raw_path),
+                "norm_path": normalize_api_path(str(raw_path)),
+                "norm_raw": normalize_api_path(str(raw_path)),
+                "file": rel_spec,
+                "line": 1,
+                "source": "openapi",
+            })
+            responses = op.get("responses")
+            if isinstance(responses, dict):
+                for code in ("200", "201", "202", "default"):
+                    resp = responses.get(code)
+                    if not isinstance(resp, dict):
+                        continue
+                    content = resp.get("content")
+                    if isinstance(content, dict):
+                        app_json = content.get("application/json")
+                        if isinstance(app_json, dict) and isinstance(app_json.get("schema"), dict):
+                            _collect_schema_keys(app_json["schema"], spec, response_keys, set())
+                    elif isinstance(resp.get("schema"), dict):
+                        # Swagger 2.0 response schema
+                        _collect_schema_keys(resp["schema"], spec, response_keys, set())
+    return endpoints, response_keys, None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Compare Backend API routes against Flutter API calls and RBAC.")
     parser.add_argument("repo", nargs="?", default=".", help="Repository root path")
     parser.add_argument("--backend", default="", help="Optional explicit backend subdir/path")
     parser.add_argument("--flutter", "--client", dest="flutter", default="", help="Optional explicit Flutter or Web/RN client subdir/path")
+    parser.add_argument("--openapi", default="", help="Optional explicit OpenAPI/Swagger JSON spec path for ground-truth route and schema key diffing")
     parser.add_argument("--exclude", action="append", default=[], help="Directory name to exclude (repeatable)")
     parser.add_argument("--out", default="_audit/sync-index.json", help="Output JSON path")
     args = parser.parse_args()
@@ -504,23 +605,47 @@ def main() -> int:
     auto_be, auto_fl, extra_be, extra_fl = discover_roots(repo)
     be_root = (repo / args.backend).resolve() if args.backend else auto_be
     fl_root = (repo / args.flutter).resolve() if args.flutter else auto_fl
+    openapi_path = _discover_openapi_spec(repo, be_root, args.openapi)
+    openapi_eps: list[dict[str, Any]] = []
+    openapi_keys: set[str] = set()
+    openapi_error: str | None = None
+    if openapi_path is not None:
+        openapi_eps, openapi_keys, openapi_error = _load_openapi_ground_truth(openapi_path, repo)
 
     report: dict[str, Any] = {
         "schema": "driftkit.sync.v1",
         "repo_root": str(repo),
         "backend_root": str(be_root) if be_root else None,
         "flutter_root": str(fl_root) if fl_root else None,
+        "openapi_spec": str(openapi_path) if openapi_path else None,
+        "openapi_error": openapi_error,
         "other_backend_candidates": [str(p.relative_to(repo).as_posix()) for p in extra_be],
         "other_client_candidates": [str(p.relative_to(repo).as_posix()) for p in extra_fl],
     }
 
     be_data = scan_backend(be_root, repo, excludes=excludes) if be_root and be_root.is_dir() else {"endpoints": [], "role_tokens": [], "skipped_oversized_files": 0}
+    if openapi_eps:
+        seen_ep = {(e["verb"], e["norm_path"]) for e in be_data["endpoints"]}
+        for oe in openapi_eps:
+            if (oe["verb"], oe["norm_path"]) not in seen_ep:
+                be_data["endpoints"].append(oe)
+                seen_ep.add((oe["verb"], oe["norm_path"]))
     fl_data = scan_flutter(fl_root, repo, excludes=excludes) if fl_root and fl_root.is_dir() else {"calls": [], "role_tokens": [], "mock_hints": [], "mock_hints_total": 0, "fromjson_keys": {}, "fromjson_keys_count": 0, "skipped_oversized_files": 0}
     diff = diff_endpoints(be_data["endpoints"], fl_data["calls"])
 
-    if not be_root and not fl_root:
+    schema_diff: dict[str, Any] | None = None
+    if openapi_keys:
+        client_keys = set(fl_data["fromjson_keys"].keys())
+        schema_diff = {
+            "spec_response_keys_count": len(openapi_keys),
+            "matched_keys": sorted(client_keys & openapi_keys)[:150],
+            "client_only_keys": sorted(client_keys - openapi_keys)[:150],
+            "spec_only_keys": sorted(openapi_keys - client_keys)[:150],
+        }
+
+    if not be_root and not fl_root and not openapi_eps:
         status = "ROOTS_NOT_FOUND"
-    elif not be_root:
+    elif not be_root and not openapi_eps:
         status = "MISSING_BACKEND"
     elif not fl_root:
         status = "MISSING_FLUTTER"
@@ -529,6 +654,8 @@ def main() -> int:
 
     report["summary"] = {
         "status": status,
+        "openapi_endpoints_loaded": len(openapi_eps),
+        "openapi_response_keys": len(openapi_keys),
         "backend_endpoints_raw": len(be_data["endpoints"]),
         "flutter_calls_raw": len(fl_data["calls"]),
         "matched": len(diff["matched"]),
@@ -536,7 +663,11 @@ def main() -> int:
         "flutter_only": len(diff["flutter_only"]),
         "backend_only": len(diff["backend_only"]),
         "flutter_fromjson_keys": fl_data["fromjson_keys_count"],
-        "fromjson_note": "Inventory of extracted json['key'] names only; not diffed against live backend response payloads.",
+        "fromjson_note": (
+            "Diffed against OpenAPI response schema keys in openapi_schema_diff."
+            if schema_diff is not None
+            else "Inventory of extracted json['key'] names only; supply openapi.json or --openapi for response-key diffing."
+        ),
         "flutter_mock_hints": fl_data["mock_hints_total"],
         "backend_role_tokens": len(be_data["role_tokens"]),
         "flutter_role_tokens": len(fl_data["role_tokens"]),
@@ -548,6 +679,7 @@ def main() -> int:
         "backend_only": diff["backend_only"][:300],
         "matched_sample": diff["matched"][:200],
     }
+    report["openapi_schema_diff"] = schema_diff
     report["rbac"] = {
         "backend_tokens": be_data["role_tokens"],
         "flutter_tokens": fl_data["role_tokens"],

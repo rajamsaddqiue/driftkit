@@ -226,6 +226,64 @@ class DriftkitScriptTests(unittest.TestCase):
             self.assertEqual(data["summary"]["matched"], 1)
             self.assertEqual(data["summary"]["verb_mismatches"], 0)
 
+    def test_diff_openapi_schema_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = {
+                "openapi": "3.0.3",
+                "paths": {
+                    "/api/invoices": {
+                        "get": {
+                            "responses": {
+                                "200": {
+                                    "content": {
+                                        "application/json": {
+                                            "schema": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "data": {
+                                                        "type": "array",
+                                                        "items": {"$ref": "#/components/schemas/Invoice"},
+                                                    }
+                                                },
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "components": {
+                    "schemas": {
+                        "Invoice": {
+                            "type": "object",
+                            "properties": {
+                                "invoice_id": {"type": "string"},
+                                "total_cents": {"type": "integer"},
+                            },
+                        }
+                    }
+                },
+            }
+            (root / "openapi.json").write_text(json.dumps(spec), encoding="utf-8")
+            fl = root / "mobile" / "lib"
+            fl.mkdir(parents=True)
+            (root / "mobile" / "pubspec.yaml").write_text("name: d\ndependencies:\n  flutter:\n    sdk: flutter\n", encoding="utf-8")
+            (fl / "invoices.dart").write_text(
+                "Future<void> load(dynamic dio) async { await dio.get('/api/invoices'); }\n"
+                "class Inv { factory Inv.fromJson(Map json) => Inv(id: json['invoice_id'], bad: json['ghost_field']); }\n",
+                encoding="utf-8",
+            )
+            data, _ = run_script(SCRIPTS["sync"], root, "openapi-sync.json")
+            self.assertEqual(data["summary"]["status"], "OK")
+            self.assertEqual(data["summary"]["openapi_endpoints_loaded"], 1)
+            self.assertEqual(data["summary"]["matched"], 1)
+            sd = data["openapi_schema_diff"]
+            self.assertIn("invoice_id", sd["matched_keys"])
+            self.assertIn("ghost_field", sd["client_only_keys"])
+            self.assertIn("total_cents", sd["spec_only_keys"])
+
     def test_scan_security_redacts_secrets(self) -> None:
         data, _ = run_script(SCRIPTS["sec"], self.repo, "sec-index.json")
         raw_json = json.dumps(data)
