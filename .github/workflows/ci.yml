@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.9", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Compile-check Python scripts
+        run: |
+          python -m py_compile driftkit.py install.py tests/test_scripts.py \
+            skills/drift-guard/scripts/preflight_guard.py \
+            skills/drift-core/scripts/discover_core.py \
+            skills/drift-sync/scripts/diff_backend_flutter.py \
+            skills/drift-sec/scripts/scan_security.py \
+            skills/drift-ux/scripts/scan_ui.py
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Verify installer and check mode
+        shell: python
+        run: |
+          import subprocess, sys, tempfile
+          with tempfile.TemporaryDirectory() as tmp:
+              subprocess.check_call([sys.executable, "install.py", "--target", tmp])
+              subprocess.check_call([sys.executable, "install.py", "--target", tmp, "--check"])
+
+      - name: Dogfood driftkit runner and SARIF output
+        run: python driftkit.py . --no-fail --sarif --out-dir _audit

@@ -1,0 +1,23 @@
+{
+  "schema": "driftkit.guard.v1",
+  "repo_root": "<repo>",
+  "mode": "full_repo",
+  "mode_note": null,
+  "summary": {
+    "files_scanned": 8,
+    "skipped_oversized_files": 0,
+    "skipped_gitignored_env": 0,
+    "findings_total": 0,
+    "findings_returned": 0,
+    "findings_truncated": 0,
+    "by_severity": {},
+    "by_rule": {},
+    "gate": "PASS",
+    "blocked_reasons": [],
+    "recommended_analyzers": [],
+    "external_analyzers_run": 0,
+    "note": "Combines stdlib Python AST + regex triage. Pass --run-analyzers to execute installed compiler/AST/secret engines."
+  },
+  "external_analyzers": [],
+  "findings": []
+}

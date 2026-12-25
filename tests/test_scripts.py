@@ -321,6 +321,144 @@ class DriftkitScriptTests(unittest.TestCase):
         self.assertEqual(data["summary"]["screens_missing_all_3_states"], 1)
         self.assertIn("skipped_oversized_files", data["summary"])
 
+    def test_guard_baseline_suppresses_known_and_blocks_new(self) -> None:
+        baseline_file = self.repo / ".driftkit-baseline.json"
+        save_proc = subprocess.run(
+            [sys.executable, str(SCRIPTS["guard"]), str(self.repo), "--save-baseline", str(baseline_file)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(save_proc.returncode, 0, save_proc.stdout + save_proc.stderr)
+        self.assertTrue(baseline_file.exists())
+
+        data, rc = run_script(
+            SCRIPTS["guard"],
+            self.repo,
+            "guard-baseline.json",
+            expected_rc=(0,),
+            extra_args=["--baseline", str(baseline_file)],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["summary"]["gate"], "PASS")
+        self.assertGreater(data["summary"]["baseline_suppressed_count"], 0)
+        self.assertEqual(data["summary"]["findings_total"], 0)
+
+        # Introduce a new silent catch; baseline must block only the new finding.
+        new_file = self.repo / "backend" / "new_bad.py"
+        new_file.write_text("try:\n    work()\nexcept Exception:\n    pass\n", encoding="utf-8")
+        data2, rc2 = run_script(
+            SCRIPTS["guard"],
+            self.repo,
+            "guard-baseline-new.json",
+            expected_rc=(2,),
+            extra_args=["--baseline", str(baseline_file)],
+        )
+        self.assertEqual(rc2, 2)
+        self.assertEqual(data2["summary"]["gate"], "BLOCKED")
+        self.assertEqual(data2["summary"]["findings_total"], 1)
+        self.assertEqual(data2["findings"][0]["rule"], "GUARD-SILENT-CATCH")
+
+    def test_guard_sarif_output_schema(self) -> None:
+        sarif_file = self.repo / "_audit" / "guard.sarif"
+        data, rc = run_script(
+            SCRIPTS["guard"],
+            self.repo,
+            "guard-sarif.json",
+            expected_rc=(0,),
+            extra_args=["--no-fail", "--format", "sarif", "--sarif-out", str(sarif_file)],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["version"], "2.1.0")
+        self.assertEqual(len(data["runs"]), 1)
+        results = data["runs"][0]["results"]
+        self.assertGreater(len(results), 0)
+        self.assertIn("ruleId", results[0])
+        self.assertIn("locations", results[0])
+        self.assertTrue(sarif_file.exists())
+
+    def test_guard_config_exclude_and_no_fail(self) -> None:
+        (self.repo / ".driftkit.json").write_text(
+            json.dumps({"exclude": ["backend"], "fail_on": ["CRITICAL", "HIGH"]}),
+            encoding="utf-8",
+        )
+        data, rc = run_script(
+            SCRIPTS["guard"],
+            self.repo,
+            "guard-cfg.json",
+            expected_rc=(0,),
+            extra_args=["--no-fail"],
+        )
+        self.assertEqual(rc, 0)
+        files = {f["file"] for f in data["findings"]}
+        self.assertFalse(any(f.startswith("backend/") for f in files))
+
+    def test_sync_graphql_and_native_kotlin_swift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            (r / "backend").mkdir()
+            (r / "backend" / "schema.graphql").write_text(
+                "type Query {\n  orders: [String!]!\n  unusedQuery: String\n}\n"
+                "type Mutation {\n  createOrder(name: String!): Boolean\n}\n",
+                encoding="utf-8",
+            )
+            (r / "android").mkdir()
+            (r / "android" / "build.gradle.kts").write_text("plugins {}\n", encoding="utf-8")
+            (r / "android" / "Api.kt").write_text(
+                'interface Api { @GET("/api/orders") fun list() }\n',
+                encoding="utf-8",
+            )
+            (r / "android" / "ops.graphql").write_text(
+                "query ListOrders { orders }\nquery Ghost { nope }\n",
+                encoding="utf-8",
+            )
+            (r / "backend" / "composer.json").write_text("{}", encoding="utf-8")
+            (r / "backend" / "routes.php").write_text(
+                "<?php Route::get('/api/orders', [O::class, 'index']);\n",
+                encoding="utf-8",
+            )
+            data, _ = run_script(SCRIPTS["sync"], r, "sync-gql.json", extra_args=["--client", "android"])
+            self.assertEqual(data["summary"]["matched"], 1)
+            gql = data["graphql_diff"]
+            self.assertIsNotNone(gql)
+            self.assertIn("query:orders", gql["matched"])
+            self.assertIn("query:nope", gql["client_only"])
+            self.assertIn("query:unusedQuery", gql["schema_only"])
+
+    def test_installer_lifecycle_check_force_uninstall(self) -> None:
+        installer = ROOT / "install.py"
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "skills"
+            rc_inst = subprocess.call([sys.executable, str(installer), "--target", str(target)])
+            self.assertEqual(rc_inst, 0)
+            rc_chk = subprocess.call([sys.executable, str(installer), "--target", str(target), "--check"])
+            self.assertEqual(rc_chk, 0)
+            # Mutate one installed file; --check must return non-zero.
+            (target / "drift-guard" / "SKILL.md").write_text("drifted\n", encoding="utf-8")
+            rc_stale = subprocess.call([sys.executable, str(installer), "--target", str(target), "--check"])
+            self.assertEqual(rc_stale, 1)
+            # --force restores cleanly.
+            rc_force = subprocess.call([sys.executable, str(installer), "--target", str(target), "--force"])
+            self.assertEqual(rc_force, 0)
+            rc_chk2 = subprocess.call([sys.executable, str(installer), "--target", str(target), "--check"])
+            self.assertEqual(rc_chk2, 0)
+            # --uninstall removes cleanly.
+            rc_un = subprocess.call([sys.executable, str(installer), "--target", str(target), "--uninstall"])
+            self.assertEqual(rc_un, 0)
+            self.assertFalse((target / "drift-guard").exists())
+
+    def test_unified_driftkit_runner(self) -> None:
+        runner = ROOT / "driftkit.py"
+        proc = subprocess.run(
+            [sys.executable, str(runner), str(self.repo), "--only", "guard", "--no-fail", "--sarif"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue((self.repo / "_audit" / "guard-index.json").exists())
+        self.assertTrue((self.repo / "_audit" / "guard-index.sarif").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

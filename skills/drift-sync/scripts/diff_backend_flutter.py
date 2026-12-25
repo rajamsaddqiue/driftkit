@@ -76,6 +76,17 @@ WEB_CLIENT_CALL_PATTERNS = [
     re.compile(r"\b(?:axios|api|http)\.(?P<verb>get|post|put|patch|delete)\s*(?:<[^>]+>)?\s*\(\s*['\"`](?P<path>/[^'\"`]+)['\"`]", re.IGNORECASE),
 ]
 
+KOTLIN_RETROFIT_RE = re.compile(
+    r"@(?P<verb>GET|POST|PUT|PATCH|DELETE)\s*\(\s*['\"](?P<path>[^'\"]+)['\"]\s*\)"
+)
+SWIFT_URL_RE = re.compile(
+    r"\bURL\s*\(\s*string\s*:\s*['\"][^'\"]*?(?P<path>/api/[^'\"]*)['\"]",
+    re.IGNORECASE,
+)
+GRAPHQL_TYPE_RE = re.compile(r"\b(?:extend\s+)?type\s+(Query|Mutation)\s*\{([^}]*)\}", re.DOTALL)
+GRAPHQL_FIELD_RE = re.compile(r"^\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\([^)]*\))?\s*:", re.MULTILINE)
+GRAPHQL_CLIENT_OP_RE = re.compile(r"\b(query|mutation)\b(?:\s+[A-Za-z_][A-Za-z0-9_]*)?(?:\s*\([^)]*\))?\s*\{\s*([a-zA-Z_][a-zA-Z0-9_]*)", re.DOTALL)
+
 LARAVEL_PREFIX_RE = re.compile(r"Route::prefix\s*\(\s*['\"]([^'\"]+)['\"]", re.IGNORECASE)
 FLUTTER_FROMJSON_KEY_RE = re.compile(r"\b(?:json|map|data)\s*\??\s*\[\s*['\"]([a-zA-Z0-9_]+)['\"]\s*\]")
 BACKEND_ROLE_RE = re.compile(r"(?:role|permission|can|middleware)\s*[:(]\s*['\"]([a-zA-Z0-9_.:|,-]+)['\"]", re.IGNORECASE)
@@ -221,6 +232,8 @@ def discover_roots(repo: Path) -> tuple[Path | None, Path | None, list[Path], li
             pkg_text, _ = read_text_safe(cur / "package.json")
             if any(fw in pkg_text for fw in ('"react"', '"next"', '"vue"', '"svelte"', '"react-native"', '"@angular/core"')):
                 flutter_candidates.append(cur)
+        elif "build.gradle.kts" in filenames or "build.gradle" in filenames or "Package.swift" in filenames:
+            flutter_candidates.append(cur)
         has_next_api = (cur / "app" / "api").is_dir() or (cur / "src" / "app" / "api").is_dir() or (cur / "pages" / "api").is_dir()
         if (
             "composer.json" in filenames
@@ -358,8 +371,16 @@ def scan_flutter(flutter_root: Path, repo_root: Path, excludes: set[str] | None 
 
     lib_dir = flutter_root / "lib" if (flutter_root / "lib").is_dir() else (flutter_root / "src" if (flutter_root / "src").is_dir() else flutter_root)
     is_flutter = (flutter_root / "pubspec.yaml").is_file()
-    client_exts = {".dart"} if is_flutter else {".js", ".ts", ".jsx", ".tsx", ".vue", ".svelte"}
-    active_patterns = FLUTTER_CALL_PATTERNS if is_flutter else WEB_CLIENT_CALL_PATTERNS
+    is_native = (flutter_root / "build.gradle.kts").is_file() or (flutter_root / "build.gradle").is_file() or (flutter_root / "Package.swift").is_file()
+    if is_flutter:
+        client_exts = {".dart"}
+        active_patterns = FLUTTER_CALL_PATTERNS
+    elif is_native:
+        client_exts = {".kt", ".java", ".swift"}
+        active_patterns = [KOTLIN_RETROFIT_RE, SWIFT_URL_RE]
+    else:
+        client_exts = {".js", ".ts", ".jsx", ".tsx", ".vue", ".svelte"}
+        active_patterns = WEB_CLIENT_CALL_PATTERNS
     for fpath in walk_files(lib_dir, client_exts, excludes=excludes):
         f_rel = fpath.relative_to(repo_root).as_posix()
         text, was_oversized = read_text_safe(fpath)
@@ -590,6 +611,40 @@ def _load_openapi_ground_truth(spec_path: Path, repo_root: Path) -> tuple[list[d
     return endpoints, response_keys, None
 
 
+def scan_graphql(repo: Path, excludes: set[str] | None = None) -> dict[str, Any] | None:
+    """Lightweight GraphQL schema vs. client operation diff."""
+    schema_ops: set[str] = set()
+    client_ops: set[str] = set()
+    schema_files = 0
+    for fpath in walk_files(repo, {".graphql", ".gql"}, excludes=excludes):
+        text, was_oversized = read_text_safe(fpath)
+        if was_oversized or not text:
+            continue
+        type_matches = list(GRAPHQL_TYPE_RE.finditer(text))
+        if type_matches:
+            schema_files += 1
+            for tm in type_matches:
+                op_kind = "query" if tm.group(1) == "Query" else "mutation"
+                body = tm.group(2)
+                for fm in GRAPHQL_FIELD_RE.finditer(body):
+                    field_name = fm.group(1)
+                    if not field_name.startswith("__"):
+                        schema_ops.add(f"{op_kind}:{field_name}")
+        else:
+            for cm in GRAPHQL_CLIENT_OP_RE.finditer(text):
+                client_ops.add(f"{cm.group(1).lower()}:{cm.group(2)}")
+    if not schema_files and not client_ops:
+        return None
+    return {
+        "schema_files": schema_files,
+        "schema_operations_count": len(schema_ops),
+        "client_operations_count": len(client_ops),
+        "matched": sorted(schema_ops & client_ops)[:150],
+        "client_only": sorted(client_ops - schema_ops)[:150],
+        "schema_only": sorted(schema_ops - client_ops)[:150],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Compare Backend API routes against Flutter API calls and RBAC.")
     parser.add_argument("repo", nargs="?", default=".", help="Repository root path")
@@ -632,6 +687,7 @@ def main() -> int:
                 seen_ep.add((oe["verb"], oe["norm_path"]))
     fl_data = scan_flutter(fl_root, repo, excludes=excludes) if fl_root and fl_root.is_dir() else {"calls": [], "role_tokens": [], "mock_hints": [], "mock_hints_total": 0, "fromjson_keys": {}, "fromjson_keys_count": 0, "skipped_oversized_files": 0}
     diff = diff_endpoints(be_data["endpoints"], fl_data["calls"])
+    graphql_diff = scan_graphql(repo, excludes=excludes)
 
     schema_diff: dict[str, Any] | None = None
     if openapi_keys:
@@ -680,6 +736,7 @@ def main() -> int:
         "matched_sample": diff["matched"][:200],
     }
     report["openapi_schema_diff"] = schema_diff
+    report["graphql_diff"] = graphql_diff
     report["rbac"] = {
         "backend_tokens": be_data["role_tokens"],
         "flutter_tokens": fl_data["role_tokens"],

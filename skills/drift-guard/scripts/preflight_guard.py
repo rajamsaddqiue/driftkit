@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import json
 import os
 import re
@@ -565,32 +566,202 @@ def scan_repo(repo: Path, changed_only: bool = False, staged_only: bool = False,
     }
 
 
+def _load_config(repo: Path, explicit_path: str = "") -> dict[str, Any]:
+    """Load optional .driftkit.json config without external dependencies."""
+    cfg_path = (Path(explicit_path) if explicit_path else repo / ".driftkit.json")
+    if explicit_path and not cfg_path.is_absolute():
+        cfg_path = repo / cfg_path
+    if not cfg_path.is_file():
+        return {}
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"Invalid driftkit config {cfg_path}: {exc}")
+
+
+def _finding_fingerprint(item: dict[str, Any]) -> str:
+    """Line-number-independent fingerprint so moving lines does not break baselines."""
+    raw = f"{item.get('rule', '')}|{item.get('file', '')}|{item.get('snippet', '')}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _load_baseline(path: Path) -> set[str]:
+    if not path.is_file():
+        return set()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"Invalid baseline file {path}: {exc}")
+    fps = data.get("fingerprints", []) if isinstance(data, dict) else []
+    return {str(x) for x in fps}
+
+
+def _save_baseline(findings: list[dict[str, Any]], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fps = sorted({_finding_fingerprint(f) for f in findings})
+    payload = {
+        "schema": "driftkit.baseline.v1",
+        "count": len(fps),
+        "fingerprints": fps,
+    }
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def _to_sarif(report: dict[str, Any]) -> dict[str, Any]:
+    """Convert a drift-guard report to SARIF 2.1.0 for GitHub Code Scanning."""
+    level_map = {
+        "CRITICAL": "error",
+        "HIGH": "error",
+        "MEDIUM": "warning",
+        "LOW": "note",
+    }
+    rules_by_id: dict[str, dict[str, Any]] = {}
+    results: list[dict[str, Any]] = []
+    for item in report.get("findings", []):
+        rule_id = str(item.get("rule", "GUARD-UNKNOWN"))
+        desc = str(item.get("description", rule_id))
+        sev = str(item.get("severity", "MEDIUM")).upper()
+        level = level_map.get(sev, "warning")
+        if rule_id not in rules_by_id:
+            rules_by_id[rule_id] = {
+                "id": rule_id,
+                "shortDescription": {"text": desc},
+                "defaultConfiguration": {"level": level},
+            }
+        results.append({
+            "ruleId": rule_id,
+            "level": level,
+            "message": {"text": f"{desc}: {item.get('snippet', '')}"},
+            "partialFingerprints": {"primaryLocationLineHash": item.get("fingerprint", _finding_fingerprint(item))},
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": {"uri": str(item.get("file", ""))},
+                    "region": {"startLine": max(1, int(item.get("line", 1)))},
+                }
+            }],
+        })
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "driftkit-guard",
+                    "informationUri": "https://github.com/rajamsaddqiue/driftkit",
+                    "rules": list(rules_by_id.values()),
+                }
+            },
+            "results": results,
+        }],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run fast pre-flight/post-edit drift gate.")
     parser.add_argument("repo", nargs="?", default=".", help="Repository root path")
+    parser.add_argument("--config", default="", help="Optional path to .driftkit.json config")
     parser.add_argument("--changed", action="store_true", help="Scan only git-changed/untracked files")
     parser.add_argument("--staged", action="store_true", help="Scan only git-staged files (ideal for pre-commit hooks)")
     parser.add_argument("--run-analyzers", action="store_true", help="Execute locally installed real analyzers (ruff, mypy, tsc, eslint, phpstan, flutter, gitleaks, semgrep)")
     parser.add_argument("--exclude", action="append", default=[], help="Directory name to exclude (repeatable)")
+    parser.add_argument("--baseline", default="", help="Baseline JSON path to suppress known existing findings")
+    parser.add_argument("--save-baseline", default="", help="Save current findings as a baseline JSON and exit 0")
+    parser.add_argument("--format", choices=("json", "sarif"), default="json", help="Primary output format")
+    parser.add_argument("--sarif-out", default="", help="Optional extra SARIF 2.1.0 output path")
     parser.add_argument("--no-fail", action="store_true", help="Always exit 0 even when gate is BLOCKED (audit-only mode)")
-    parser.add_argument("--out", default="_audit/guard-index.json", help="Output JSON path")
+    parser.add_argument("--out", default="_audit/guard-index.json", help="Output path")
     args = parser.parse_args()
 
     repo = Path(args.repo).resolve()
     if not repo.is_dir():
         raise SystemExit(f"Repository path not found: {repo}")
 
-    report = scan_repo(repo, changed_only=args.changed, staged_only=args.staged, excludes=set(args.exclude), run_analyzers=args.run_analyzers)
+    cfg = _load_config(repo, args.config)
+    cfg_excludes = set(str(x) for x in cfg.get("exclude", [])) if isinstance(cfg.get("exclude"), list) else set()
+    fail_on_raw = cfg.get("fail_on", ["CRITICAL", "HIGH"])
+    fail_on = {str(x).upper() for x in fail_on_raw} if isinstance(fail_on_raw, list) else {"CRITICAL", "HIGH"}
+
+    report = scan_repo(
+        repo,
+        changed_only=args.changed,
+        staged_only=args.staged,
+        excludes=cfg_excludes | set(args.exclude),
+        run_analyzers=args.run_analyzers,
+    )
+
+    for item in report["findings"]:
+        item["fingerprint"] = _finding_fingerprint(item)
+
+    if args.save_baseline:
+        b_path = Path(args.save_baseline)
+        if not b_path.is_absolute():
+            b_path = repo / b_path
+        _save_baseline(report["findings"], b_path)
+        print(f"[drift-guard] saved baseline ({len(report['findings'])} finding(s)) -> {b_path}")
+        return 0
+
+    baseline_arg = args.baseline or (str(cfg.get("baseline")) if cfg.get("baseline") else "")
+    baseline_suppressed = 0
+    if baseline_arg:
+        b_path = Path(baseline_arg)
+        if not b_path.is_absolute():
+            b_path = repo / b_path
+        known = _load_baseline(b_path)
+        if known:
+            kept: list[dict[str, Any]] = []
+            for item in report["findings"]:
+                if item["fingerprint"] in known:
+                    baseline_suppressed += 1
+                else:
+                    kept.append(item)
+            report["findings"] = kept
+            new_sev: Counter[str] = Counter(x["severity"] for x in kept)
+            new_rules: Counter[str] = Counter(x["rule"] for x in kept)
+            s = report["summary"]
+            s["baseline_suppressed_count"] = baseline_suppressed
+            s["findings_total"] = len(kept)
+            s["findings_returned"] = len(kept)
+            s["by_severity"] = dict(new_sev)
+            s["by_rule"] = dict(new_rules.most_common())
+            blocked_reasons = [r for r in s["blocked_reasons"] if r != "high_or_critical_findings"]
+            if any(new_sev.get(lvl, 0) > 0 for lvl in fail_on):
+                blocked_reasons.insert(0, "high_or_critical_findings")
+            s["blocked_reasons"] = blocked_reasons
+            s["gate"] = "BLOCKED" if blocked_reasons else "PASS"
+        else:
+            report["summary"]["baseline_suppressed_count"] = 0
+    else:
+        report["summary"]["baseline_suppressed_count"] = 0
+        if fail_on != {"CRITICAL", "HIGH"}:
+            s = report["summary"]
+            sev_map = s["by_severity"]
+            blocked_reasons = [r for r in s["blocked_reasons"] if r != "high_or_critical_findings"]
+            if any(sev_map.get(lvl, 0) > 0 for lvl in fail_on):
+                blocked_reasons.insert(0, "high_or_critical_findings")
+            s["blocked_reasons"] = blocked_reasons
+            s["gate"] = "BLOCKED" if blocked_reasons else "PASS"
+
     out_path = Path(args.out)
     if not out_path.is_absolute():
         out_path = repo / out_path
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    primary_payload = _to_sarif(report) if args.format == "sarif" else report
+    out_path.write_text(json.dumps(primary_payload, indent=2), encoding="utf-8")
+
+    if args.sarif_out:
+        sarif_path = Path(args.sarif_out)
+        if not sarif_path.is_absolute():
+            sarif_path = repo / sarif_path
+        sarif_path.parent.mkdir(parents=True, exist_ok=True)
+        sarif_path.write_text(json.dumps(_to_sarif(report), indent=2), encoding="utf-8")
 
     s = report["summary"]
     print(f"[drift-guard] mode={report['mode']} scanned={s['files_scanned']} skipped_oversized={s['skipped_oversized_files']} gate={s['gate']}")
     if report["mode_note"]:
         print(f"  warning: {report['mode_note']}")
+    if baseline_arg:
+        print(f"  baseline_suppressed={baseline_suppressed}")
     print(f"  findings={s['findings_total']} truncated={s['findings_truncated']} by_severity={s['by_severity']}")
     print(f"  wrote: {out_path}")
     if s["gate"] == "BLOCKED" and not args.no_fail:
