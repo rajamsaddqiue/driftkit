@@ -71,7 +71,8 @@ driftkit/
 ├── PROMPTS.md
 ├── shared/
 │   ├── ai-engineering-laws.md
-│   └── evidence-contract.md
+│   ├── evidence-contract.md
+│   └── hooks/pre-commit.sh
 ├── skills/
 │   ├── drift-guard/  (SKILL.md + scripts/preflight_guard.py)
 │   ├── drift-core/   (SKILL.md + scripts/discover_core.py)

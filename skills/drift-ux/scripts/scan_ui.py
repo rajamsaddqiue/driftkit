@@ -33,22 +33,25 @@ SKIP_DIRS = {
 
 UI_EXTS = {".dart", ".php", ".html", ".vue", ".jsx", ".tsx", ".css", ".scss", ".svelte", ".astro", ".twig"}
 
-THEME_FILE_HINT = re.compile(r"(theme|colors?|tokens?|styles?|palette)", re.IGNORECASE)
+THEME_FILE_HINT = re.compile(r"(?:^|/)(?:app_)?(?:theme|themes|colors?|tokens?|styles?|palette)(?:s|_config|_data)?\.(?:dart|css|scss|ts|js|json|blade\.php)$", re.IGNORECASE)
 SCREEN_FILE_HINT = re.compile(r"(screen|page|view|blade\.php)$", re.IGNORECASE)
 
 DART_HEX_RE = re.compile(r"Color\s*\(\s*0x[0-9A-Fa-f]{8}\s*\)")
-DART_FIXED_COLOR_RE = re.compile(r"\bColors\.(?:white|black|grey|red|blue|green|orange|purple|yellow)\b")
-WEB_HEX_RE = re.compile(r"(?<![&\w])#[0-9A-Fa-f]{3,8}\b")
+DART_FIXED_COLOR_RE = re.compile(r"\bColors\.(?:white|black|grey|red|blue|green|orange|purple|yellow|indigo|teal|pink|amber|cyan|brown|deepPurple|blueGrey|deepOrange|lightBlue|lightGreen|lime)(?:Accent)?\b")
+WEB_HEX_RE = re.compile(r"(?<!href=[\"'])(?<!url\()(?<![&\w])#[0-9A-Fa-f]{3,8}\b")
+WEB_RGB_HSL_RE = re.compile(r"\b(?:rgba?|hsla?)\s*\(\s*\d")
 PLACEHOLDER_RE = re.compile(r"(lorem ipsum|example\.(?:com|org)|test@test|foo@bar\.com|john doe|123-456-7890|000-000-0000|coming soon|\bTBD\b|\bTODO:|\bFIXME:)", re.IGNORECASE)
-HARDCODE_CURRENCY_RE = re.compile(r"(['\"])(\\\$|\$|€|£|₹|Rs\.?\s*)\d")
+HARDCODE_CURRENCY_RE = re.compile(r"(['\"])(?:(?:\\\$|\$|€|£|₹|Rs\.?)\s*\d|(?:USD|EUR|GBP|PKR|INR|AUD|CAD|SAR|AED)\s+\d)")
 DART_ICON_BTN_RE = re.compile(r"IconButton\s*\(")
 TOOLTIP_RE = re.compile(r"(tooltip:|semanticLabel:|Semantics\()")
 
-LOADING_HINT = re.compile(r"(isLoading|CircularProgressIndicator|Shimmer|skeleton|AsyncValue\.loading|loading\s*\?)", re.IGNORECASE)
-EMPTY_HINT = re.compile(r"(isEmpty|no\s+(?:data|items|results|records|orders|products)|EmptyState|empty_state)", re.IGNORECASE)
-ERROR_HINT = re.compile(r"(hasError|errorMessage|Retry|onError|AsyncValue\.error)", re.IGNORECASE)
+LOADING_HINT = re.compile(r"(\bisLoading\b|CircularProgressIndicator|\bShimmer\b|\bskeleton\b|AsyncValue\.loading|\bloading\s*\?)", re.IGNORECASE)
+EMPTY_HINT = re.compile(r"(\bisEmpty\b|\bno\s+(?:data|items|results|records|orders|products)\b|EmptyState|empty_state)", re.IGNORECASE)
+ERROR_HINT = re.compile(r"(\bhasError\b|\berrorMessage\b|\bonError\b|AsyncValue\.error|['\"]Retry['\"])", re.IGNORECASE)
+DATA_SCREEN_HINT = re.compile(r"(?:\b(?:Future|Stream|FutureBuilder|StreamBuilder|Provider|Bloc|Cubit|http\.|dio\.|fetch\(|useQuery|useEffect|repository|controller|isLoading|hasError|isEmpty)\b|ref\.watch|\b(?:orders|items|products|users)(?:screen|page|view|list)?\b)", re.IGNORECASE)
+_CATCH_COMMENT = r"(?://[^\n]*|/\*[^*]*(?:\*(?!/)[^*]*)*\*/)"
 SILENT_CATCH_RE = re.compile(
-    r"\b(?:catch\s*(?:\([^)]*\))?|on\s+[A-Z][A-Za-z0-9_<>]*)\s*\{\s*(?://[^\n]*)?\s*\}"
+    rf"\b(?:catch\s*(?:\([^)]*\))?|on\s+[A-Z][A-Za-z0-9_<>]*)\s*\{{\s*(?:{_CATCH_COMMENT}\s*)*\}}"
 )
 FAKE_DELAY_RE = re.compile(r"\bFuture\.delayed\s*\(")
 
@@ -95,79 +98,72 @@ def scan_repo(repo: Path, excludes: set[str] | None = None) -> dict[str, Any]:
             lines = text.splitlines()
             file_counts: Counter[str] = Counter()
 
+            def _add_hit(h_type: str, line_no: int, snippet: str) -> None:
+                nonlocal hits_truncated
+                counts[h_type] += 1
+                file_counts[h_type] += 1
+                if len(hits) < max_hits:
+                    hits.append({"type": h_type, "file": f_rel, "line": line_no, "snippet": snippet[:140]})
+                else:
+                    hits_truncated += 1
+
+            in_block_comment = False
             for i, line in enumerate(lines, start=1):
                 stripped = line.strip()
+                if in_block_comment:
+                    if "*/" in stripped:
+                        in_block_comment = False
+                    continue
+                if stripped.startswith("/*") and "*/" not in stripped:
+                    in_block_comment = True
+                    continue
                 if stripped.startswith(("//", "/*", "*", "<!--")):
                     continue
 
                 if ext == ".dart" and not is_theme_file:
                     if DART_HEX_RE.search(line):
-                        counts["dart_hex_color"] += 1
-                        file_counts["dart_hex_color"] += 1
-                        if len(hits) < 500:
-                            hits.append({"type": "dart_hex_color", "file": f_rel, "line": i, "snippet": stripped[:140]})
+                        _add_hit("dart_hex_color", i, stripped)
                     elif DART_FIXED_COLOR_RE.search(line):
-                        counts["dart_fixed_color"] += 1
-                        file_counts["dart_fixed_color"] += 1
-                        if len(hits) < 500:
-                            hits.append({"type": "dart_fixed_color", "file": f_rel, "line": i, "snippet": stripped[:140]})
+                        _add_hit("dart_fixed_color", i, stripped)
                 elif ext in {".php", ".html", ".vue", ".jsx", ".tsx", ".css", ".scss"} and not is_theme_file:
-                    # Skip CSS custom property definitions (--token: #...)
-                    if WEB_HEX_RE.search(line) and not re.match(r"^\s*--[a-zA-Z0-9_-]+\s*:", line):
-                        counts["web_hex_color"] += 1
-                        file_counts["web_hex_color"] += 1
-                        if len(hits) < 500:
-                            hits.append({"type": "web_hex_color", "file": f_rel, "line": i, "snippet": stripped[:140]})
+                    # Skip CSS custom property definitions (--token: ...), HTML anchors, and SVG url(#id) refs.
+                    if not re.match(r"^\s*--[a-zA-Z0-9_-]+\s*:", line):
+                        if WEB_HEX_RE.search(line):
+                            _add_hit("web_hex_color", i, stripped)
+                        elif WEB_RGB_HSL_RE.search(line):
+                            _add_hit("web_rgb_hsl_color", i, stripped)
 
                 if PLACEHOLDER_RE.search(line):
-                    counts["placeholder_or_todo"] += 1
-                    file_counts["placeholder_or_todo"] += 1
-                    if len(hits) < 500:
-                        hits.append({"type": "placeholder_or_todo", "file": f_rel, "line": i, "snippet": stripped[:140]})
+                    _add_hit("placeholder_or_todo", i, stripped)
 
                 if HARDCODE_CURRENCY_RE.search(line):
-                    counts["hardcoded_currency_amount"] += 1
-                    file_counts["hardcoded_currency_amount"] += 1
-                    if len(hits) < max_hits:
-                        hits.append({"type": "hardcoded_currency_amount", "file": f_rel, "line": i, "snippet": stripped[:140]})
-                    else:
-                        hits_truncated += 1
+                    _add_hit("hardcoded_currency_amount", i, stripped)
 
                 if ext == ".dart" and FAKE_DELAY_RE.search(line):
-                    counts["fake_delay_hint"] += 1
-                    file_counts["fake_delay_hint"] += 1
-                    if len(hits) < max_hits:
-                        hits.append({"type": "fake_delay_hint", "file": f_rel, "line": i, "snippet": stripped[:140]})
-                    else:
-                        hits_truncated += 1
+                    _add_hit("fake_delay_hint", i, stripped)
 
             # Multi-line silent catch block detection
             for m in SILENT_CATCH_RE.finditer(text):
                 line_no = text.count("\n", 0, m.start()) + 1
-                counts["silent_catch"] += 1
-                file_counts["silent_catch"] += 1
-                if len(hits) < max_hits:
-                    hits.append({
-                        "type": "silent_catch",
-                        "file": f_rel,
-                        "line": line_no,
-                        "snippet": m.group(0).replace("\n", " ").strip()[:140],
-                    })
-                else:
-                    hits_truncated += 1
+                _add_hit("silent_catch", line_no, m.group(0).replace("\n", " ").strip())
 
             if SCREEN_FILE_HINT.search(fname) or ("screens/" in f_rel.lower() or "pages/" in f_rel.lower()):
                 has_loading = bool(LOADING_HINT.search(text))
                 has_empty = bool(EMPTY_HINT.search(text))
                 has_error = bool(ERROR_HINT.search(text))
-                icon_btns = len(DART_ICON_BTN_RE.findall(text)) if ext == ".dart" else 0
+                likely_static = not bool(DATA_SCREEN_HINT.search(text))
+                icon_matches = list(DART_ICON_BTN_RE.finditer(text)) if ext == ".dart" else []
+                icon_btns = len(icon_matches)
+                icon_missing_tooltip = sum(1 for m in icon_matches if "tooltip:" not in text[m.start():m.start() + 260])
                 a11y_labels = len(TOOLTIP_RE.findall(text)) if ext == ".dart" else 0
                 missing = [k for k, v in [("loading", has_loading), ("empty", has_empty), ("error", has_error)] if not v]
                 screen_checks.append({
                     "file": f_rel,
+                    "likely_static": likely_static,
                     "missing_states": missing,
                     "hardcode_count": sum(file_counts.values()),
                     "icon_buttons": icon_btns,
+                    "icon_buttons_missing_tooltip": icon_missing_tooltip,
                     "a11y_labels": a11y_labels,
                 })
 
@@ -184,7 +180,8 @@ def scan_repo(repo: Path, excludes: set[str] | None = None) -> dict[str, Any]:
             "theme_files_detected": len(theme_files),
             "screens_profiled": len(screen_checks),
             "issue_counts": dict(counts),
-            "screens_missing_all_3_states": sum(1 for s in screen_checks if len(s["missing_states"]) == 3),
+            "screens_missing_all_3_states": sum(1 for s in screen_checks if len(s["missing_states"]) == 3 and not s["likely_static"]),
+            "static_screens_excluded_from_state_count": sum(1 for s in screen_checks if s["likely_static"]),
         },
         "theme_files": theme_files[:50],
         "top_screens_to_review": screen_checks[:120],

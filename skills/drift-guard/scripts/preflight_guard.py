@@ -61,24 +61,30 @@ CONFIG_SECRET_EXTS = {
 }
 
 SECRET_RE = re.compile(
-    r"(?i)(sk-[a-z0-9_-]{16,}|sk_live_[a-z0-9]{16,}|whsec_[a-z0-9]{16,}|AIza[0-9A-Za-z_-]{25,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,}|SG\.[A-Za-z0-9_-]{16,}|ya29\.[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}|(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?)://[^/\s:@]+:[^/\s@]+@[^\s'\"]+)"
+    r"(?i)(sk-[a-z0-9_-]{16,}|pk_live_[a-z0-9]{12,}|sk_live_[a-z0-9]{16,}|whsec_[a-z0-9]{16,}|AIza[0-9A-Za-z_-]{25,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,}|SG\.[A-Za-z0-9_-]{16,}|ya29\.[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}|(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?)://[^/\s:@]+:[^/\s@]+@[^\s'\"]+)"
 )
 
 PRIVKEY_RE = re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----")
 
 # Linear (non-nested quantifier) silent-catch matcher covering JS/PHP/Dart/Python.
+_CATCH_COMMENT = r"(?://[^\n]*|/\*[^*]*(?:\*(?!/)[^*]*)*\*/)"
 MULTILINE_EMPTY_CATCH_RE = re.compile(
-    r"\b(?:catch\s*(?:\([^)]*\))?|on\s+[A-Z][A-Za-z0-9_<>]*)\s*\{\s*(?://[^\n]*)?\s*\}|\bexcept\b[^\n:]*:\s*(?:#[^\n]*)?\n[ \t]*(?:pass\b|\.{3})|\bexcept\b[^\n:]*:[ \t]*(?:pass\b|\.{3})"
+    rf"\b(?:catch\s*(?:\([^)]*\))?|on\s+[A-Z][A-Za-z0-9_<>]*)\s*\{{\s*(?:{_CATCH_COMMENT}\s*)*\}}|\bexcept\b[^\n:]*:\s*(?:#[^\n]*)?\n[ \t]*(?:pass\b|\.{3})|\bexcept\b[^\n:]*:[ \t]*(?:pass\b|\.{3})"
 )
 
-# Require >=16 chars AND at least one digit (avoids flagging plain snake_case identifiers like 'session_secret_key').
+# Match quoted secret/password/token assignments (>=8 chars, skips obvious placeholders and pure lowercase snake_case labels like 'refresh_token_header').
 GENERIC_SECRET_ASSIGN_RE = re.compile(
-    r"""(?i)\b(?:api_?key|secret(?:_?key)?|auth_?token|access_?token|password|passwd|db_?pass|jwt_?secret|token)\b\s*[:=]\s*['"](?!(?:<|\$\{|%[a-z]|your[_-]|changeme|example|placeholder|test|dummy|none|null|true|false))(?=[A-Za-z0-9_!@#$%^&*+=.:/-]*\d)(?=[A-Za-z0-9_!@#$%^&*+=.:/-]*[A-Za-z])([A-Za-z0-9_!@#$%^&*+=.:/-]{16,})['"]"""
+    r"""(?i)\b(?:api_?key|secret(?:_?key)?|auth_?token|access_?token|password|passwd|db_?pass|jwt_?secret|token)\b\s*[:=]\s*['"](?!(?:<|\$\{|%[a-z]|your[_-]|changeme|example|placeholder|test|dummy|none|null|true|false|\*+))(?![a-z]+(?:_[a-z]+)+['"])([A-Za-z0-9_!@#$%^&*+=.:/-]{8,})['"]"""
 )
 
-# Also catch fallback literals after `= expr || '...'` / `?? '...'` / `?: '...'` (skip {var}/${var} interpolations).
+# Match unquoted .env secrets (e.g. DB_PASSWORD=..., AWS_SECRET_ACCESS_KEY=...).
+ENV_SECRET_RE = re.compile(
+    r"""(?im)^[ \t]*(?:export[ \t]+)?(?:[A-Z0-9_]*(?:PASSWORD|PASSWD|DB_PASS|SECRET|API_?KEY|ACCESS_?KEY|AUTH_?TOKEN|PRIVATE_?KEY|JWT_KEY|JWT_SECRET))\s*=\s*(?!['"]?(?:<|\$\{|your[_-]|changeme|example|placeholder|null|none|true|false|\s*$))['"]?([^\s#'"]{6,})['"]?"""
+)
+
+# Catch fallback literals after `||`, `??`, `?:`, or Python `or` (skip {var}/${var} interpolations).
 SECRET_FALLBACK_RE = re.compile(
-    r"""(?i)\b(?:SECRET|JWT_KEY|JWT_SECRET|API_KEY)\b[^\n;'"]{0,40}(?:\|\||\?\?|\?:)\s*['"](?!\{|\$\{)([^'"]{6,})['"]"""
+    r"""(?i)\b(?:SECRET|JWT_KEY|JWT_SECRET|API_KEY)\b[^\n;]{0,60}(?:\|\||\?\?|\?:|\bor\b)\s*['"](?!\{|\$\{)([^'"]{6,})['"]"""
 )
 
 # Built dynamically so this scanner never triggers its own stub/placeholder rules.
@@ -92,19 +98,21 @@ SECRET_RULES: list[tuple[str, str, str, re.Pattern[str]]] = [
     ("CRITICAL", "GUARD-PRIVKEY", "Embedded private key header", PRIVKEY_RE),
 ]
 
+MULTILINE_MASS_ASSIGN_RE = re.compile(
+    r"(?:(?:create|update|fill)\s*\(\s*\$request->all\s*\(\s*\)|\.(?:create|update|insert|findOneAndUpdate)\s*\(\s*(?:req\.body|\{\s*\.\.\.req\.body))"
+)
+
 CODE_RULES: list[tuple[str, str, str, re.Pattern[str], set[str] | None]] = [
     ("HIGH", "GUARD-STUB", "Unimplemented stub or deferred work marker left in code",
      re.compile(_STUB_PATTERN, re.IGNORECASE), None),
-    ("HIGH", "GUARD-MASS-ASSIGN", "Unfiltered request body passed directly to write",
-     re.compile(r"(?:(?:create|update|fill)\s*\(\s*\$request->all\s*\(\s*\)|\.(?:create|update|insert|findOneAndUpdate)\s*\(\s*(?:req\.body|\{\s*\.\.\.req\.body))"), {".php", ".js", ".ts"}),
     ("MEDIUM", "GUARD-PLACEHOLDER", "Sample or dummy text left in source",
      re.compile(_PLACEHOLDER_PATTERN, re.IGNORECASE), None),
     ("MEDIUM", "GUARD-FAKE-DELAY", "Artificial Future.delayed stub (verify real async call)",
      re.compile(r"\bFuture\.delayed\s*\("), {".dart"}),
     ("MEDIUM", "GUARD-DEBUG-PRINT", "Leftover debug logging in source",
      re.compile(r"\b(?:console\.log|var_dump|dd|print_r|breakpoint)\s*\("), {".php", ".js", ".ts", ".jsx", ".tsx", ".py"}),
-    ("MEDIUM", "GUARD-DEBUG-PRINT", "Leftover PHP/JS dump() call in source",
-     re.compile(r"(?<!json\.)(?<!yaml\.)\bdump\s*\("), {".php", ".js", ".ts", ".jsx", ".tsx"}),
+    ("MEDIUM", "GUARD-DEBUG-PRINT", "Leftover standalone PHP/JS dump() call in source",
+     re.compile(r"(?<![.\w])dump\s*\("), {".php", ".js", ".ts", ".jsx", ".tsx"}),
 ]
 
 IGNORE_MARKER = "driftkit:ignore"
@@ -112,18 +120,27 @@ MAX_FILE_BYTES = 512_000
 MAX_FINDINGS = 400
 
 
+def _mask_val(val: str) -> str:
+    # Never leak a large fraction of short secrets.
+    if len(val) <= 10:
+        return "<REDACTED>"
+    return f"{val[:2]}...<REDACTED>"
+
+
 def _mask_group1(m: re.Match[str]) -> str:
     start = m.start(1) - m.start(0)
     end = m.end(1) - m.start(0)
     full = m.group(0)
     val = m.group(1)
-    return full[:start] + f"{val[:4]}...<REDACTED>" + full[end:]
+    return full[:start] + _mask_val(val) + full[end:]
 
 
-def redact(line: str) -> str:
-    cleaned = SECRET_RE.sub(lambda m: f"{m.group(0)[:4]}...<REDACTED>", line.strip())
+def redact(line: str, is_env: bool = False) -> str:
+    cleaned = SECRET_RE.sub(lambda m: _mask_val(m.group(0)), line.strip())
     cleaned = GENERIC_SECRET_ASSIGN_RE.sub(_mask_group1, cleaned)
     cleaned = SECRET_FALLBACK_RE.sub(_mask_group1, cleaned)
+    if is_env:
+        cleaned = ENV_SECRET_RE.sub(_mask_group1, cleaned)
     if "PRIVATE KEY" in cleaned:
         return "<REDACTED_PRIVATE_KEY_HEADER>"
     return cleaned[:160]
@@ -220,11 +237,26 @@ def _scan_python_ast(text: str, f_rel: str) -> list[tuple[str, str, str, int, st
     except SyntaxError:
         return []
     sub_aliases: set[str] = set()
+    os_aliases: set[str] = set()
+    sub_mod_aliases: set[str] = {"subprocess"}
+    os_mod_aliases: set[str] = {"os"}
+    sub_funcs = {"run", "Popen", "call", "check_output", "check_call"}
+    os_funcs = {"system", "popen"}
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+        if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name in {"run", "Popen", "call"}:
+                if alias.name == "subprocess":
+                    sub_mod_aliases.add(alias.asname or alias.name)
+                elif alias.name == "os":
+                    os_mod_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+            for alias in node.names:
+                if alias.name in sub_funcs:
                     sub_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "os":
+            for alias in node.names:
+                if alias.name in os_funcs:
+                    os_aliases.add(alias.asname or alias.name)
     hits: list[tuple[str, str, str, int, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ExceptHandler):
@@ -237,18 +269,27 @@ def _scan_python_ast(text: str, f_rel: str) -> list[tuple[str, str, str, int, st
                     kind = "pass" if is_pass else "..."
                     hits.append(("HIGH", "GUARD-SILENT-CATCH", f"AST: except handler swallows error with {kind}", node.lineno, f"except ...: {kind}"))
         elif isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in os_funcs
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in os_mod_aliases
+            ) or (isinstance(node.func, ast.Name) and node.func.id in os_aliases):
+                os_name = f"os.{node.func.attr}" if isinstance(node.func, ast.Attribute) else node.func.id
+                hits.append(("HIGH", "GUARD-CMD-SHELL", f"AST: {os_name}() executes through a shell", node.lineno, f"{os_name}(...)"))
+                continue
             fn_name: str | None = None
-            if isinstance(node.func, ast.Attribute) and node.func.attr in {"run", "Popen", "call"} and isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess":
-                fn_name = f"subprocess.{node.func.attr}"
+            if isinstance(node.func, ast.Attribute) and node.func.attr in sub_funcs and isinstance(node.func.value, ast.Name) and node.func.value.id in sub_mod_aliases:
+                fn_name = f"{node.func.value.id}.{node.func.attr}"
             elif isinstance(node.func, ast.Name) and node.func.id in sub_aliases:
                 fn_name = node.func.id
             if fn_name:
-                shell_true = any(
-                    kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True
-                    for kw in node.keywords
-                )
-                if shell_true:
-                    hits.append(("HIGH", "GUARD-CMD-SHELL", "AST: subprocess called with shell=True", node.lineno, f"{fn_name}(..., shell=True)"))
+                for kw in node.keywords:
+                    if kw.arg != "shell":
+                        continue
+                    is_explicit_false = isinstance(kw.value, ast.Constant) and kw.value.value in (False, 0, None)
+                    if not is_explicit_false:
+                        hits.append(("HIGH", "GUARD-CMD-SHELL", "AST: subprocess called with non-false shell argument", node.lineno, f"{fn_name}(..., shell=...)"))
     return hits
 
 
@@ -303,7 +344,9 @@ def scan_repo(repo: Path, changed_only: bool = False, staged_only: bool = False,
         is_blade = fpath.name.endswith(".blade.php")
         is_env = fpath.name.startswith(".env") and not fpath.name.endswith(".example")
         is_config = ext in CONFIG_SECRET_EXTS
-        is_test = bool(parts.intersection({"tests", "test"}))
+        is_test = bool(parts.intersection({"tests", "test", "spec", "__tests__", "fixtures"})) or bool(
+            re.search(r"(?:_test\.py$|\.test\.[^.]+$|\.spec\.[^.]+$)", fpath.name)
+        )
         if ext not in SCAN_EXTS and not is_blade and not is_env and not is_config:
             continue
         if fpath.name.endswith((".g.dart", ".freezed.dart", ".min.js", ".lock")):
@@ -331,7 +374,9 @@ def scan_repo(repo: Path, changed_only: bool = False, staged_only: bool = False,
                     if rule_id == "GUARD-SECRET" and matched_secret_rule:
                         continue
                     matched_secret_rule = True
-                    _record(findings, sev_counts, rule_counts, sev, rule_id, desc, f_rel, i, redact(line), truncated_ref)
+                    _record(findings, sev_counts, rule_counts, sev, rule_id, desc, f_rel, i, redact(line, is_env=is_env), truncated_ref)
+            if is_env and not matched_secret_rule and ENV_SECRET_RE.search(line):
+                _record(findings, sev_counts, rule_counts, "HIGH", "GUARD-SECRET", "Unquoted secret/password assignment in .env file", f_rel, i, redact(line, is_env=True), truncated_ref)
 
             if is_env or is_test or is_config or IGNORE_MARKER in line:
                 continue
@@ -359,14 +404,38 @@ def scan_repo(repo: Path, changed_only: bool = False, staged_only: bool = False,
                     ast_catch_lines.add(line_no)
                 _record(findings, sev_counts, rule_counts, sev, rule_id, desc, f_rel, line_no, snippet, truncated_ref)
 
-        # Multi-line empty catch detection (skip .env, config, and test suites).
-        if not is_env and not is_test and not is_config:
+        # Multi-line mass assignment check for PHP/JS/TS.
+        if ext in {".php", ".js", ".ts"} and not is_env and not is_test:
+            for m in MULTILINE_MASS_ASSIGN_RE.finditer(text):
+                line_no = text.count("\n", 0, m.start()) + 1
+                line_text = lines[line_no - 1] if 0 < line_no <= len(lines) else ""
+                if IGNORE_MARKER in line_text or "re.compile(" in line_text or line_text.strip().startswith(("//", "#", "/*", "*")):
+                    continue
+                _record(
+                    findings,
+                    sev_counts,
+                    rule_counts,
+                    "HIGH",
+                    "GUARD-MASS-ASSIGN",
+                    "Unfiltered request body passed directly to write",
+                    f_rel,
+                    line_no,
+                    m.group(0).replace("\n", " ").strip()[:140],
+                    truncated_ref,
+                )
+
+        # Multi-line empty catch detection (skip Python — handled cleanly by AST — plus .env, config, and test suites).
+        if ext != ".py" and not is_env and not is_test and not is_config:
             for m in MULTILINE_EMPTY_CATCH_RE.finditer(text):
                 line_no = text.count("\n", 0, m.start()) + 1
                 if line_no in ast_catch_lines:
                     continue
                 line_text = lines[line_no - 1] if 0 < line_no <= len(lines) else ""
                 if IGNORE_MARKER in line_text or "re.compile(" in line_text:
+                    continue
+                line_start = text.rfind("\n", 0, m.start()) + 1
+                prefix = text[line_start:m.start()]
+                if prefix.count("'") % 2 == 1 or prefix.count('"') % 2 == 1:
                     continue
                 _record(
                     findings,
@@ -383,7 +452,12 @@ def scan_repo(repo: Path, changed_only: bool = False, staged_only: bool = False,
 
     sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
     findings.sort(key=lambda x: (sev_order.get(x["severity"], 9), x["file"], x["line"]))
-    gate = "BLOCKED" if (sev_counts.get("CRITICAL", 0) > 0 or sev_counts.get("HIGH", 0) > 0) else "PASS"
+    blocked_reasons: list[str] = []
+    if sev_counts.get("CRITICAL", 0) > 0 or sev_counts.get("HIGH", 0) > 0:
+        blocked_reasons.append("high_or_critical_findings")
+    if skipped_oversized > 0:
+        blocked_reasons.append(f"skipped_oversized_files={skipped_oversized}")
+    gate = "BLOCKED" if blocked_reasons else "PASS"
 
     return {
         "schema": "driftkit.guard.v1",
@@ -400,6 +474,7 @@ def scan_repo(repo: Path, changed_only: bool = False, staged_only: bool = False,
             "by_severity": dict(sev_counts),
             "by_rule": dict(rule_counts.most_common()),
             "gate": gate,
+            "blocked_reasons": blocked_reasons,
             "recommended_analyzers": _detect_external_analyzers(repo, saw_py),
             "note": "Combines stdlib Python AST + regex triage. Pair with recommended_analyzers and real runtime tests.",
         },

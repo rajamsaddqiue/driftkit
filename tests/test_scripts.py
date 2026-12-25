@@ -231,6 +231,10 @@ class DriftkitScriptTests(unittest.TestCase):
         self.assertIn("SEC-SECRET-KEY", rules)
         self.assertIn("SEC-GENERIC-SECRET", rules)
         self.assertIn("SEC-SECRET-FALLBACK", rules)
+        # Ensure Python `or` fallback secret in helper.py is explicitly caught (not masked by config.js).
+        fallback_files = {f["file"] for f in data["findings"] if f["rule"] == "SEC-SECRET-FALLBACK"}
+        self.assertTrue(any(f.endswith("helper.py") for f in fallback_files), f"helper.py missing from {fallback_files}")
+        self.assertTrue(any(f.endswith("config.js") for f in fallback_files), f"config.js missing from {fallback_files}")
         self.assertIn("SEC-DB-DSN", rules)
         self.assertIn("SEC-TENANT-BYPASS", rules)
         self.assertIn("SEC-MASS-ASSIGN", rules)

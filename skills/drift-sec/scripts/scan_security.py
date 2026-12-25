@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -55,33 +56,38 @@ SECRET_VALUE_RE = re.compile(
     r"(?i)(sk-[a-z0-9_-]{12,}|pk_live_[a-z0-9]{12,}|sk_live_[a-z0-9]{12,}|whsec_[a-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,}|SG\.[A-Za-z0-9_-]{16,}|ya29\.[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}|(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?)://[^/\s:@]+:[^/\s@]+@[^\s'\"]+)"
 )
 
-# Require >=16 chars AND at least one digit (avoids flagging plain snake_case identifiers like 'session_secret_key').
+# Match quoted secret/password/token assignments (>=8 chars, skips placeholders and pure lowercase snake_case labels like 'refresh_token_header').
 GENERIC_SECRET_ASSIGN_RE = re.compile(
-    r"""(?i)\b(?:api_?key|secret(?:_?key)?|auth_?token|access_?token|password|passwd|db_?pass|jwt_?secret|token)\b\s*[:=]\s*['"](?!(?:<|\$\{|%[a-z]|your[_-]|changeme|example|placeholder|test|dummy|none|null|true|false))(?=[A-Za-z0-9_!@#$%^&*+=.:/-]*\d)(?=[A-Za-z0-9_!@#$%^&*+=.:/-]*[A-Za-z])([A-Za-z0-9_!@#$%^&*+=.:/-]{16,})['"]"""
+    r"""(?i)\b(?:api_?key|secret(?:_?key)?|auth_?token|access_?token|password|passwd|db_?pass|jwt_?secret|token)\b\s*[:=]\s*['"](?!(?:<|\$\{|%[a-z]|your[_-]|changeme|example|placeholder|test|dummy|none|null|true|false|\*+))(?![a-z]+(?:_[a-z]+)+['"])([A-Za-z0-9_!@#$%^&*+=.:/-]{8,})['"]"""
+)
+ENV_SECRET_RE = re.compile(
+    r"""(?im)^[ \t]*(?:export[ \t]+)?(?:[A-Z0-9_]*(?:PASSWORD|PASSWD|DB_PASS|SECRET|API_?KEY|ACCESS_?KEY|AUTH_?TOKEN|PRIVATE_?KEY|JWT_KEY|JWT_SECRET))\s*=\s*(?!['"]?(?:<|\$\{|your[_-]|changeme|example|placeholder|null|none|true|false|\s*$))['"]?([^\s#'"]{6,})['"]?"""
 )
 SECRET_FALLBACK_RE = re.compile(
-    r"""(?i)\b(?:SECRET|JWT_KEY|JWT_SECRET|API_KEY)\b[^\n;'"]{0,40}(?:\|\||\?\?|\?:)\s*['"](?!\{|\$\{)([^'"]{6,})['"]"""
+    r"""(?i)\b(?:SECRET|JWT_KEY|JWT_SECRET|API_KEY)\b[^\n;]{0,60}(?:\|\||\?\?|\?:|\bor\b)\s*['"](?!\{|\$\{)([^'"]{6,})['"]"""
 )
-SECRET_RULE_IDS = {"SEC-SECRET-KEY", "SEC-GENERIC-SECRET", "SEC-DB-DSN", "SEC-PRIVKEY", "SEC-SECRET-FALLBACK"}
-MULTILINE_RULE_IDS = {"SEC-SQL-RAW", "SEC-CMD-EXEC"}
+SECRET_RULE_IDS = {"SEC-SECRET-KEY", "SEC-GENERIC-SECRET", "SEC-ENV-SECRET", "SEC-DB-DSN", "SEC-PRIVKEY", "SEC-SECRET-FALLBACK"}
+MULTILINE_RULE_IDS = {"SEC-SQL-RAW", "SEC-CMD-EXEC", "SEC-MASS-ASSIGN", "SEC-MASS-ASSIGN-JS", "SEC-IOS-ATS-BYPASS"}
 MAX_FILE_BYTES = 512_000
 MAX_FINDINGS = 600
 
 RULES: list[tuple[str, str, str, str, re.Pattern[str], set[str] | None]] = [
     ("CRITICAL", "SEC-SECRET-KEY", "CWE-798", "Potential hardcoded API/cloud secret or JWT",
-     re.compile(r"(sk-[a-zA-Z0-9_-]{16,}|AIza[0-9A-Za-z_-]{25,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|sk_live_[a-zA-Z0-9]{16,}|whsec_[a-zA-Z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{16,}|SG\.[A-Za-z0-9_-]{16,}|ya29\.[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,})"), None),
+     re.compile(r"(sk-[a-zA-Z0-9_-]{16,}|pk_live_[a-zA-Z0-9]{12,}|AIza[0-9A-Za-z_-]{25,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|sk_live_[a-zA-Z0-9]{16,}|whsec_[a-zA-Z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{16,}|SG\.[A-Za-z0-9_-]{16,}|ya29\.[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,})"), None),
     ("HIGH", "SEC-GENERIC-SECRET", "CWE-798", "Potential hardcoded secret/password/token assignment",
      GENERIC_SECRET_ASSIGN_RE, None),
+    ("HIGH", "SEC-ENV-SECRET", "CWE-798", "Unquoted secret/password assignment in .env file",
+     ENV_SECRET_RE, {".env"}),
     ("CRITICAL", "SEC-DB-DSN", "CWE-798", "Database connection string with embedded credentials",
      re.compile(r"(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?)://[^/\s:@]+:[^/\s@]+@[^\s'\"]+"), None),
     ("CRITICAL", "SEC-PRIVKEY", "CWE-798", "Private key header embedded in source",
      re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"), None),
     ("HIGH", "SEC-SQL-RAW", "CWE-89", "Raw SQL call with possible variable interpolation",
-     re.compile(r"(?:DB::raw|whereRaw|selectRaw|orderByRaw|execute)\s*\([^)]*(?:\$[a-zA-Z_]|f['\"]|\+\s*[a-zA-Z_])"), {".php", ".py", ".js", ".ts"}),
+     re.compile(r"(?:DB::raw|whereRaw|selectRaw|orderByRaw|execute)\s*\([^)]*(?:\$[a-zA-Z_]|f['\"]|\+\s*[a-zA-Z_]|\.format\s*\(|['\"][^'\"]*%[sd]['\"]\s*%)"), {".php", ".py", ".js", ".ts"}),
     ("HIGH", "SEC-CMD-EXEC", "CWE-78", "Shell/command execution call",
-     re.compile(r"(?:(?<![.\w])(?<!def\s)(?:shell_exec|passthru|proc_open|exec|system)\s*\(|os\.system\s*\(|subprocess\.(?:Popen|call|run)\s*\(\s*(?!\[|\()[^,)\s]+|subprocess\.(?:Popen|call|run)\s*\([^)]*shell\s*=\s*True|subprocess\.(?:Popen|call|run)\s*\(\s*[\[(]\s*['\"][^'\"]+['\"]\s*,\s*[a-zA-Z_][a-zA-Z0-9_]*)"), {".php", ".py", ".js", ".ts"}),
+     re.compile(r"(?:(?<![.\w])(?<!def\s)(?:shell_exec|passthru|proc_open|exec|system)\s*\()"), {".php", ".js", ".ts"}),
     ("HIGH", "SEC-EVAL", "CWE-95", "Dynamic eval/unserialize call",
-     re.compile(r"\b(?:eval|unserialize|pickle\.loads|yaml\.load)\s*\("), {".php", ".py", ".js", ".ts"}),
+     re.compile(r"\b(?:eval|unserialize|pickle\.loads)\s*\(|\byaml\.load\s*\((?![^\n)]*SafeLoader)"), {".php", ".py", ".js", ".ts"}),
     ("HIGH", "SEC-TENANT-BYPASS", "CWE-639", "Global scope bypass (verify tenant isolation)",
      re.compile(r"\bwithoutGlobalScope(?:s)?\s*\("), {".php"}),
     ("HIGH", "SEC-MASS-ASSIGN", "CWE-915", "Unfiltered request->all() passed to create/update/fill",
@@ -90,14 +96,18 @@ RULES: list[tuple[str, str, str, str, re.Pattern[str], set[str] | None]] = [
      re.compile(r"(?:\.(?:create|update|insert|findOneAndUpdate)\s*\(\s*(?:req\.body|\{\s*\.\.\.req\.body))"), {".js", ".ts"}),
     ("HIGH", "SEC-SECRET-FALLBACK", "CWE-798", "Hardcoded fallback secret/JWT key in code",
      SECRET_FALLBACK_RE, {".js", ".ts", ".php", ".py"}),
-    ("HIGH", "SEC-WEAK-HASH", "CWE-328", "Weak hash (MD5/SHA1) near password/token context",
-     re.compile(r"\b(?:md5|sha1)\s*\([^)]*(?:pass|pwd|secret|token)", re.IGNORECASE), {".php", ".py", ".js", ".ts"}),
+    ("HIGH", "SEC-WEAK-HASH", "CWE-328", "Weak hash (MD5/SHA1) near password/token context or hashlib call",
+     re.compile(r"\b(?:md5|sha1)\s*\([^)]*(?:pass|pwd|secret|token)|\bhashlib\.(?:md5|sha1)\s*\((?![^\n)]*usedforsecurity\s*=\s*False)", re.IGNORECASE), {".php", ".py", ".js", ".ts"}),
     ("HIGH", "SEC-XSS-RAW", "CWE-79", "Unescaped raw HTML rendering sink",
      re.compile(r"(\{!!\s*\$|dangerouslySetInnerHTML|v-html\s*=|innerHTML\s*=)"), {".php", ".js", ".ts", ".jsx", ".tsx"}),
     ("HIGH", "SEC-TLS-BYPASS", "CWE-295", "TLS certificate validation disabled",
      re.compile(r"(badCertificateCallback\s*=\s*\([^)]*\)\s*=>\s*true|verify\s*=\s*False|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"]?0)"), None),
     ("HIGH", "SEC-DART-CLEARTEXT", "CWE-319", "Cleartext HTTP endpoint in Flutter code",
      re.compile(r"['\"]http://(?!localhost|127\.0\.0\.1|10\.0\.2\.2)[a-zA-Z0-9.-]+"), {".dart"}),
+    ("HIGH", "SEC-ANDROID-CLEARTEXT", "CWE-319", "Android cleartext traffic explicitly allowed",
+     re.compile(r'(?:android:usesCleartextTraffic|cleartextTrafficPermitted)\s*=\s*["\']true["\']'), {".xml"}),
+    ("HIGH", "SEC-IOS-ATS-BYPASS", "CWE-319", "iOS App Transport Security disabled (NSAllowsArbitraryLoads)",
+     re.compile(r"<key>\s*NSAllowsArbitraryLoads\s*</key>\s*<true\s*/>"), {".plist"}),
     ("MEDIUM", "SEC-PREFS-TOKEN", "CWE-312", "Potential sensitive token/secret stored in SharedPreferences",
      re.compile(r"(?:prefs|sharedPreferences)\.set(?:String|Object)\s*\([^)]*(?:token|password|secret|api_?key|jwt)", re.IGNORECASE), {".dart"}),
     ("MEDIUM", "SEC-ANDROID-EXPORTED", "CWE-926", "Android component explicitly exported=true (review intent filter)",
@@ -111,24 +121,114 @@ RULES: list[tuple[str, str, str, str, re.Pattern[str], set[str] | None]] = [
 ]
 
 
-def redact(line: str) -> str:
+def _mask_val(val: str) -> str:
+    if len(val) <= 10:
+        return "<REDACTED>"
+    return f"{val[:2]}...<REDACTED>"
+
+
+def redact(line: str, is_env: bool = False) -> str:
     def _mask(match: re.Match[str]) -> str:
-        val = match.group(0)
-        return f"{val[:4]}...<REDACTED>"
+        return _mask_val(match.group(0))
 
     def _mask_group1(match: re.Match[str]) -> str:
         start = match.start(1) - match.start(0)
         end = match.end(1) - match.start(0)
         full = match.group(0)
         val = match.group(1)
-        return full[:start] + f"{val[:4]}...<REDACTED>" + full[end:]
+        return full[:start] + _mask_val(val) + full[end:]
 
     cleaned = SECRET_VALUE_RE.sub(_mask, line.strip())
     cleaned = GENERIC_SECRET_ASSIGN_RE.sub(_mask_group1, cleaned)
     cleaned = SECRET_FALLBACK_RE.sub(_mask_group1, cleaned)
+    if is_env:
+        cleaned = ENV_SECRET_RE.sub(_mask_group1, cleaned)
     if "PRIVATE KEY" in cleaned:
         return "<REDACTED_PRIVATE_KEY_HEADER>"
     return cleaned[:160]
+
+
+def _python_string_lines(tree: ast.AST) -> set[int]:
+    """Return 1-indexed line numbers covered purely by standalone Python string/docstring statements."""
+    lines: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            start = getattr(node, "lineno", None)
+            end = getattr(node, "end_lineno", start)
+            if start is not None and end is not None:
+                lines.update(range(start, end + 1))
+        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            start = getattr(node.value, "lineno", None)
+            end = getattr(node.value, "end_lineno", start)
+            if start is not None and end is not None:
+                lines.update(range(start, end + 1))
+    return lines
+
+
+def _scan_python_cmd_ast(tree: ast.AST, f_rel: str) -> list[dict[str, Any]]:
+    sub_aliases: set[str] = set()
+    os_aliases: set[str] = set()
+    sub_mod_aliases: set[str] = {"subprocess"}
+    os_mod_aliases: set[str] = {"os"}
+    sub_funcs = {"run", "Popen", "call", "check_output", "check_call"}
+    os_funcs = {"system", "popen"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "subprocess":
+                    sub_mod_aliases.add(alias.asname or alias.name)
+                elif alias.name == "os":
+                    os_mod_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+            for alias in node.names:
+                if alias.name in sub_funcs:
+                    sub_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "os":
+            for alias in node.names:
+                if alias.name in os_funcs:
+                    os_aliases.add(alias.asname or alias.name)
+    hits: list[dict[str, Any]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in os_funcs
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in os_mod_aliases
+        ) or (isinstance(node.func, ast.Name) and node.func.id in os_aliases):
+            os_name = f"{node.func.value.id}.{node.func.attr}" if isinstance(node.func, ast.Attribute) else node.func.id
+            hits.append({
+                "severity": "HIGH",
+                "rule": "SEC-CMD-EXEC",
+                "cwe": "CWE-78",
+                "description": f"AST: {os_name}() executes through a shell",
+                "file": f_rel,
+                "line": node.lineno,
+                "snippet": f"{os_name}(...)",
+            })
+            continue
+        fn_name: str | None = None
+        if isinstance(node.func, ast.Attribute) and node.func.attr in sub_funcs and isinstance(node.func.value, ast.Name) and node.func.value.id in sub_mod_aliases:
+            fn_name = f"{node.func.value.id}.{node.func.attr}"
+        elif isinstance(node.func, ast.Name) and node.func.id in sub_aliases:
+            fn_name = node.func.id
+        if fn_name:
+            for kw in node.keywords:
+                if kw.arg != "shell":
+                    continue
+                is_explicit_false = isinstance(kw.value, ast.Constant) and kw.value.value in (False, 0, None)
+                if not is_explicit_false:
+                    hits.append({
+                        "severity": "HIGH",
+                        "rule": "SEC-CMD-EXEC",
+                        "cwe": "CWE-78",
+                        "description": "AST: subprocess called with non-false shell argument",
+                        "file": f_rel,
+                        "line": node.lineno,
+                        "snippet": f"{fn_name}(..., shell=...)",
+                    })
+    return hits
 
 
 def _is_gitignored(repo: Path, f_rel: str) -> bool:
@@ -178,8 +278,24 @@ def scan_repo(repo: Path, excludes: set[str] | None = None) -> dict[str, Any]:
                 continue
 
             files_scanned += 1
-            is_test = bool(set(Path(f_rel).parts).intersection({"tests", "test"}))
+            is_test = bool(set(Path(f_rel).parts).intersection({"tests", "test", "spec", "__tests__", "fixtures"}))
             lines = text.splitlines()
+            py_tree: ast.AST | None = None
+            py_str_lines: set[int] = set()
+            if ext == ".py" and not is_env and not is_test:
+                try:
+                    py_tree = ast.parse(text)
+                    py_str_lines = _python_string_lines(py_tree)
+                except SyntaxError:
+                    py_tree = None
+                if py_tree is not None:
+                    for h in _scan_python_cmd_ast(py_tree, f_rel):
+                        sev_counts[h["severity"]] += 1
+                        rule_counts[h["rule"]] += 1
+                        if len(findings) < MAX_FINDINGS:
+                            findings.append(h)
+                        else:
+                            truncated += 1
             for i, line in enumerate(lines, start=1):
                 stripped = line.strip()
                 is_comment = stripped.startswith(("//", "#", "/*", "*"))
@@ -203,12 +319,12 @@ def scan_repo(repo: Path, excludes: set[str] | None = None) -> dict[str, Any]:
                                 "description": desc,
                                 "file": f_rel,
                                 "line": i,
-                                "snippet": redact(line),
+                                "snippet": redact(line, is_env=is_env),
                             })
                         else:
                             truncated += 1
 
-            # Multi-line scan for SQL interpolation and shell/command execution rules.
+            # Multi-line scan for SQL interpolation, command exec, mass assignment, and iOS ATS bypass.
             if not is_env and not is_test:
                 for sev, rule_id, cwe, desc, pat, exts in RULES:
                     if rule_id not in MULTILINE_RULE_IDS:
@@ -217,6 +333,8 @@ def scan_repo(repo: Path, excludes: set[str] | None = None) -> dict[str, Any]:
                         continue
                     for m in pat.finditer(text):
                         line_no = text.count("\n", 0, m.start()) + 1
+                        if ext == ".py" and rule_id == "SEC-SQL-RAW" and line_no in py_str_lines:
+                            continue
                         line_text = lines[line_no - 1] if 0 < line_no <= len(lines) else ""
                         if line_text.strip().startswith(("//", "#", "/*", "*")) or "re.compile(" in line_text:
                             continue
@@ -263,6 +381,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run secret-redacting static security sweep.")
     parser.add_argument("repo", nargs="?", default=".", help="Repository root path")
     parser.add_argument("--exclude", action="append", default=[], help="Directory name to exclude (repeatable)")
+    parser.add_argument("--fail-on", choices=("none", "critical", "high", "medium", "low"), default="none", help="Exit 2 when findings at or above this severity exist")
     parser.add_argument("--out", default="_audit/sec-index.json", help="Output JSON path")
     args = parser.parse_args()
 
@@ -281,6 +400,11 @@ def main() -> int:
     print(f"[drift-sec] scanned {s['files_scanned']} files in {repo}")
     print(f"  findings={s['findings_total']} by_severity={s['by_severity']}")
     print(f"  wrote: {out_path}")
+    if args.fail_on != "none":
+        rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+        thresh = rank[args.fail_on]
+        if any(rank.get(sev.lower(), 9) <= thresh and count > 0 for sev, count in s["by_severity"].items()):
+            return 2
     return 0
 
 

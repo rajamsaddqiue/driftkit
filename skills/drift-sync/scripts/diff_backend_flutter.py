@@ -27,7 +27,17 @@ SKIP_DIRS = {
     "cache",
     "Pods",
     "_audit",
+    "tests",
+    "test",
+    "spec",
+    "__tests__",
+    "fixtures",
 }
+
+LARAVEL_MATCH_RE = re.compile(
+    r"Route::match\s*\(\s*\[(?P<verbs>[^\]]+)\]\s*,\s*['\"](?P<path>[^'\"]+)['\"]",
+    re.IGNORECASE,
+)
 
 BACKEND_ROUTE_PATTERNS = [
     re.compile(
@@ -49,21 +59,20 @@ BACKEND_ROUTE_PATTERNS = [
 
 FLUTTER_CALL_PATTERNS = [
     re.compile(
-        r"\.(?P<verb>get|post|put|patch|delete)\s*(?:<[^>]+>)?\s*\(\s*['\"](?P<path>[^'\"]+)['\"]",
+        r"(?<!\bcache)(?<!\bbox)(?<!\bprefs)(?<!\bmap)(?<!\bstorage)(?<!\bstore)(?<!\bstate)(?<!\bhive)(?<!\bsettings)\.(?P<verb>get|post|put|patch|delete)\s*(?:<[^>]+>)?\s*\(\s*['\"](?P<path>[^'\"]+)['\"]",
         re.IGNORECASE,
     ),
     re.compile(
         r"Uri\.parse\s*\(\s*['\"][^'\"]*?(?P<path>/api/[^'\"]*)['\"]",
         re.IGNORECASE,
     ),
-    re.compile(
-        r"(?:http|dio)\.(?P<verb>get|post|put|patch|delete)\s*\(\s*['\"][^'\"]*?(?P<path>/[^'\"]+)['\"]",
-        re.IGNORECASE,
-    ),
 ]
 
+FETCH_CALL_RE = re.compile(r"\bfetch\s*\(\s*['\"`](?P<path>/[^'\"`]+)['\"`]", re.IGNORECASE)
+FETCH_METHOD_RE = re.compile(r"\bmethod\s*:\s*['\"](GET|POST|PUT|PATCH|DELETE)['\"]", re.IGNORECASE)
+
 WEB_CLIENT_CALL_PATTERNS = [
-    re.compile(r"\bfetch\s*\(\s*['\"`](?P<path>/api/[^'\"`]+)['\"`](?:\s*,\s*\{[^}]*\bmethod\s*:\s*['\"](?P<verb>GET|POST|PUT|PATCH|DELETE)['\"])?", re.IGNORECASE),
+    FETCH_CALL_RE,
     re.compile(r"\b(?:axios|api|http)\.(?P<verb>get|post|put|patch|delete)\s*(?:<[^>]+>)?\s*\(\s*['\"`](?P<path>/[^'\"`]+)['\"`]", re.IGNORECASE),
 ]
 
@@ -152,8 +161,8 @@ def normalize_api_path(raw: str) -> str:
     p = re.sub(r"<[^>]+>", "{param}", p)
     p = re.sub(r":[a-zA-Z_][a-zA-Z0-9_]*", "{param}", p)
     p = re.sub(r"/+", "/", p)
-    # Strip common API version prefixes for fuzzy parity matching
-    p = re.sub(r"^/api(/v\d+)?(?=/|$)", "", p, flags=re.IGNORECASE)
+    # Strip bare /api prefix but preserve version segments (/v1, /v2) so version drift is caught.
+    p = re.sub(r"^/api(?=/|$)", "", p, flags=re.IGNORECASE)
     if not p:
         p = "/"
     if len(p) > 1 and p.endswith("/"):
@@ -161,9 +170,41 @@ def normalize_api_path(raw: str) -> str:
     return p.lower()
 
 
-def discover_roots(repo: Path) -> tuple[Path | None, Path | None]:
-    flutter_root: Path | None = None
-    backend_root: Path | None = None
+def _extract_fetch_verb(text: str, after_url_idx: int) -> str:
+    """Extract method from a brace-balanced fetch(url, { ... }) options object."""
+    rest = text[after_url_idx:]
+    m_comma = re.match(r"\s*,\s*\{", rest)
+    if not m_comma:
+        return "GET"
+    start = m_comma.end() - 1
+    depth = 0
+    end = len(rest)
+    in_quote: str | None = None
+    for idx in range(start, len(rest)):
+        ch = rest[idx]
+        if in_quote:
+            if ch == "\\":
+                continue
+            if ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ("'", '"', "`"):
+            in_quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end = idx + 1
+                break
+    opts = rest[start:end]
+    mm = FETCH_METHOD_RE.search(opts)
+    return mm.group(1).upper() if mm else "GET"
+
+
+def discover_roots(repo: Path) -> tuple[Path | None, Path | None, list[Path], list[Path]]:
+    flutter_candidates: list[Path] = []
+    backend_candidates: list[Path] = []
 
     for dirpath, dirnames, filenames in os.walk(repo):
         cur = Path(dirpath)
@@ -172,23 +213,43 @@ def discover_roots(repo: Path) -> tuple[Path | None, Path | None]:
             dirnames[:] = []
             continue
         dirnames[:] = [d for d in sorted(dirnames) if d not in SKIP_DIRS]
-        if flutter_root is None and "pubspec.yaml" in filenames:
+        if "pubspec.yaml" in filenames:
             text, _ = read_text_safe(cur / "pubspec.yaml")
             if "flutter:" in text:
-                flutter_root = cur
-        if flutter_root is None and "package.json" in filenames and not (cur / "routes").is_dir():
+                flutter_candidates.append(cur)
+        elif "package.json" in filenames and not (cur / "routes").is_dir():
             pkg_text, _ = read_text_safe(cur / "package.json")
             if any(fw in pkg_text for fw in ('"react"', '"next"', '"vue"', '"svelte"', '"react-native"', '"@angular/core"')):
-                flutter_root = cur
-        if backend_root is None and (
+                flutter_candidates.append(cur)
+        has_next_api = (cur / "app" / "api").is_dir() or (cur / "src" / "app" / "api").is_dir() or (cur / "pages" / "api").is_dir()
+        if (
             "composer.json" in filenames
             or "manage.py" in filenames
             or "go.mod" in filenames
-            or ("package.json" in filenames and (cur / "routes").is_dir())
+            or ("package.json" in filenames and ((cur / "routes").is_dir() or has_next_api))
         ):
-            backend_root = cur
+            backend_candidates.append(cur)
 
-    return backend_root, flutter_root
+    be_root = backend_candidates[0] if backend_candidates else None
+    fl_root = flutter_candidates[0] if flutter_candidates else None
+    return be_root, fl_root, backend_candidates[1:], flutter_candidates[1:]
+
+
+NEXT_ROUTE_HANDLER_RE = re.compile(
+    r"\bexport\s+(?:async\s+)?(?:function|const)\s+(GET|POST|PUT|PATCH|DELETE)\b"
+)
+
+
+def _nextjs_route_path(f_rel: str) -> str | None:
+    """Derive '/api/...' route path from Next.js App Router route.{ts,js} files."""
+    m = re.search(r"(?:^|/)(?:src/)?app(/api(?:/.*)?)/route\.(?:ts|js|tsx|jsx)$", f_rel)
+    if not m:
+        return None
+    p = m.group(1)
+    # Convert [id] / [...slug] segments to {id} / {slug}
+    p = re.sub(r"\[\.\.\.([^\]]+)\]", r"{\1}", p)
+    p = re.sub(r"\[([^\]]+)\]", r"{\1}", p)
+    return p or "/api"
 
 
 def scan_backend(backend_root: Path, repo_root: Path, excludes: set[str] | None = None) -> dict[str, Any]:
@@ -207,6 +268,21 @@ def scan_backend(backend_root: Path, repo_root: Path, excludes: set[str] | None 
             continue
         lines = text.splitlines()
 
+        next_path = _nextjs_route_path(f_rel)
+        if next_path is not None:
+            for i, line in enumerate(lines, start=1):
+                nm = NEXT_ROUTE_HANDLER_RE.search(line)
+                if nm:
+                    verb = nm.group(1).upper()
+                    endpoints.append({
+                        "verb": verb,
+                        "raw_path": next_path,
+                        "norm_path": normalize_api_path(next_path),
+                        "norm_raw": normalize_api_path(next_path),
+                        "file": f_rel,
+                        "line": i,
+                    })
+
         is_route_like = "route" in f_rel.lower() or fpath.suffix.lower() in {".py", ".js", ".ts", ".jsx", ".tsx", ".go"}
         prefix_stack: list[tuple[str, int]] = []
         brace_depth = 0
@@ -217,6 +293,25 @@ def scan_backend(backend_root: Path, repo_root: Path, excludes: set[str] | None 
                 if pm:
                     prefix_stack.append((pm.group(1).strip("/"), brace_depth))
                 active_prefix = "/".join(p for p, _ in prefix_stack if p)
+                for mm in LARAVEL_MATCH_RE.finditer(line):
+                    raw = mm.group("path")
+                    if raw.startswith(("http://", "https://")):
+                        continue
+                    verbs = re.findall(r"[A-Za-z]+", mm.group("verbs"))
+                    combined = (
+                        f"/{active_prefix}/{raw.lstrip('/')}"
+                        if active_prefix and not raw.startswith(("/api", "/" + active_prefix))
+                        else raw
+                    )
+                    for v in verbs:
+                        endpoints.append({
+                            "verb": v.upper(),
+                            "raw_path": raw,
+                            "norm_path": normalize_api_path(combined),
+                            "norm_raw": normalize_api_path(raw),
+                            "file": f_rel,
+                            "line": i,
+                        })
                 for pat in BACKEND_ROUTE_PATTERNS:
                     for m in pat.finditer(line):
                         verb = m.group("verb").upper()
@@ -275,22 +370,31 @@ def scan_flutter(flutter_root: Path, repo_root: Path, excludes: set[str] | None 
             continue
         lines = text.splitlines()
 
+        line_offset = 0
         for i, line in enumerate(lines, start=1):
             for pat in active_patterns:
+                matched_line = False
                 for m in pat.finditer(line):
-                    verb = m.groupdict().get("verb") or "GET"
                     raw = m.group("path")
                     if len(raw) < 2 or " " in raw or raw.startswith(("package:", "assets/")):
                         continue
                     if "/" not in raw:
                         continue
+                    if pat is FETCH_CALL_RE:
+                        verb = _extract_fetch_verb(text, line_offset + m.end())
+                    else:
+                        verb = (m.groupdict().get("verb") or "GET").upper()
                     calls.append({
-                        "verb": verb.upper(),
+                        "verb": verb,
                         "raw_path": raw,
                         "norm_path": normalize_api_path(raw),
                         "file": f_rel,
                         "line": i,
                     })
+                    matched_line = True
+                if matched_line:
+                    break
+            line_offset += len(line) + 1
 
             if MOCK_HINT_RE.search(line):
                 stripped = line.strip()
@@ -366,10 +470,11 @@ def diff_endpoints(be_eps: list[dict[str, Any]], fl_calls: list[dict[str, Any]])
             })
 
     backend_only = []
-    seen_be: set[str] = set()
+    seen_be: set[tuple[str, str]] = set()
     for e in be_eps:
-        if e["norm_path"] not in matched_be_keys and e["norm_raw"] not in matched_be_keys and e["norm_path"] not in seen_be:
-            seen_be.add(e["norm_path"])
+        key = (e["verb"], e["norm_path"])
+        if e["norm_path"] not in matched_be_keys and e["norm_raw"] not in matched_be_keys and key not in seen_be:
+            seen_be.add(key)
             backend_only.append({
                 "norm_path": e["norm_path"],
                 "verb": e["verb"],
@@ -396,7 +501,7 @@ def main() -> int:
 
     repo = Path(args.repo).resolve()
     excludes = set(args.exclude)
-    auto_be, auto_fl = discover_roots(repo)
+    auto_be, auto_fl, extra_be, extra_fl = discover_roots(repo)
     be_root = (repo / args.backend).resolve() if args.backend else auto_be
     fl_root = (repo / args.flutter).resolve() if args.flutter else auto_fl
 
@@ -405,6 +510,8 @@ def main() -> int:
         "repo_root": str(repo),
         "backend_root": str(be_root) if be_root else None,
         "flutter_root": str(fl_root) if fl_root else None,
+        "other_backend_candidates": [str(p.relative_to(repo).as_posix()) for p in extra_be],
+        "other_client_candidates": [str(p.relative_to(repo).as_posix()) for p in extra_fl],
     }
 
     be_data = scan_backend(be_root, repo, excludes=excludes) if be_root and be_root.is_dir() else {"endpoints": [], "role_tokens": [], "skipped_oversized_files": 0}
@@ -429,6 +536,7 @@ def main() -> int:
         "flutter_only": len(diff["flutter_only"]),
         "backend_only": len(diff["backend_only"]),
         "flutter_fromjson_keys": fl_data["fromjson_keys_count"],
+        "fromjson_note": "Inventory of extracted json['key'] names only; not diffed against live backend response payloads.",
         "flutter_mock_hints": fl_data["mock_hints_total"],
         "backend_role_tokens": len(be_data["role_tokens"]),
         "flutter_role_tokens": len(fl_data["role_tokens"]),

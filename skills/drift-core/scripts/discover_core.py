@@ -34,6 +34,11 @@ SKIP_DIRS = {
     ".nuxt",
     "Pods",
     "_audit",
+    "tests",
+    "test",
+    "spec",
+    "__tests__",
+    "fixtures",
 }
 
 MANIFEST_FILES = {
@@ -90,24 +95,69 @@ ROUTE_PATTERNS = [
     ),
 ]
 
+LARAVEL_PREFIX_RE = re.compile(r"Route::prefix\s*\(\s*['\"]([^'\"]+)['\"]", re.IGNORECASE)
+FASTAPI_ROUTER_PREFIX_RE = re.compile(r"\bAPIRouter\s*\([^)]*\bprefix\s*=\s*['\"]([^'\"]+)['\"]")
+BLOCK_COMMENT_RE = re.compile(r"/\*[^*]*(?:\*(?!/)[^*]*)*\*/")
+
 EVENT_DISPATCH_PATTERNS = [
     re.compile(r"\bevent\s*\(\s*new\s+([A-Z][A-Za-z0-9_]+)"),
     re.compile(r"\b([A-Z][A-Za-z0-9_]+)::dispatch\s*\("),
     re.compile(r"\bemit\s*\(\s*['\"]([a-zA-Z0-9_.:-]+)['\"]"),
-    re.compile(r"\bdispatch\s*\(\s*new\s+([A-Z][A-Za-z0-9_]+)"),
 ]
 
 EVENT_LISTENER_PATTERNS = [
     re.compile(r"([A-Z][A-Za-z0-9_]+)::class\s*=>"),
     re.compile(r"Event::listen\s*\(\s*([A-Z][A-Za-z0-9_]+)::class"),
+    re.compile(r"function\s+handle\s*\(\s*([A-Z][A-Za-z0-9_]+)\s+\$"),
     re.compile(r"\bon\s*\(\s*['\"]([a-zA-Z0-9_.:-]+)['\"]"),
 ]
 
 STUB_HINT_RE = re.compile(r"(?:NotImplementedError|UnimplementedError|TODO\s*:\s*implement|FIXME\s*:\s*implement|throw\s+new\s+(?:Error|Exception)\s*\(\s*['\"]not implemented)", re.IGNORECASE)
 
+_CATCH_COMMENT = r"(?://[^\n]*|/\*[^*]*(?:\*(?!/)[^*]*)*\*/)"
 EMPTY_CATCH_RE = re.compile(
-    r"\b(?:catch\s*(?:\([^)]*\))?|on\s+[A-Z][A-Za-z0-9_<>]*)\s*\{\s*(?://[^\n]*)?\s*\}|\bexcept\b[^\n:]*:\s*(?:#[^\n]*)?\n[ \t]*(?:pass\b|\.{3})|\bexcept\b[^\n:]*:[ \t]*(?:pass\b|\.{3})"
+    rf"\b(?:catch\s*(?:\([^)]*\))?|on\s+[A-Z][A-Za-z0-9_<>]*)\s*\{{\s*(?:{_CATCH_COMMENT}\s*)*\}}|\bexcept\b[^\n:]*:\s*(?:#[^\n]*)?\n[ \t]*(?:pass\b|\.{3})|\bexcept\b[^\n:]*:[ \t]*(?:pass\b|\.{3})"
 )
+
+
+def _brace_delta(line: str, in_block_comment: bool = False) -> tuple[int, bool]:
+    """Count net { / } outside quotes, // comments, and /* ... */ comments."""
+    cleaned_parts: list[str] = []
+    i = 0
+    n = len(line)
+    in_quote: str | None = None
+    while i < n:
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "/":
+            break
+        if ch in ("'", '"'):
+            in_quote = ch
+            i += 1
+            continue
+        cleaned_parts.append(ch)
+        i += 1
+    cleaned = "".join(cleaned_parts)
+    return cleaned.count("{") - cleaned.count("}"), in_block_comment
 
 MODEL_PATTERNS = [
     re.compile(r"class\s+([A-Z][A-Za-z0-9_]+)\s+extends\s+(?:Model|Authenticatable|Pivot)\b"),
@@ -190,6 +240,8 @@ def scan_repo(root: Path, excludes: set[str] | None = None) -> dict[str, Any]:
     listeners: set[str] = set()
     stubs: list[dict[str, Any]] = []
     empty_catches: list[dict[str, Any]] = []
+    stubs_total = 0
+    empty_catches_total = 0
     file_counts: Counter[str] = Counter()
     module_seen: set[str] = set()
     skipped_oversized = 0
@@ -240,60 +292,100 @@ def scan_repo(root: Path, excludes: set[str] | None = None) -> dict[str, Any]:
                 or ext in {".py", ".js", ".ts", ".jsx", ".tsx", ".go", ".rb", ".java", ".kt", ".rs"}
             )
             if is_route_file:
+                prefix_stack: list[tuple[str, int]] = []
+                brace_depth = 0
+                in_block_comment = False
+                fastapi_prefix = ""
+                if ext == ".py":
+                    fm = FASTAPI_ROUTER_PREFIX_RE.search(text)
+                    if fm:
+                        fastapi_prefix = fm.group(1).strip("/")
                 for i, line in enumerate(lines, start=1):
-                    if "re.compile(" in line:
-                        continue
-                    for pat in ROUTE_PATTERNS:
-                        for m in pat.finditer(line):
-                            verb = m.group("verb").upper()
-                            raw_path = m.group("path")
-                            if raw_path.startswith(("http://", "https://")):
-                                continue
-                            routes.append({
-                                "verb": verb,
-                                "path": raw_path,
-                                "norm_path": normalize_path(raw_path),
-                                "file": f_rel,
-                                "line": i,
-                                "snippet": line.strip()[:140],
-                            })
+                    stripped = line.strip()
+                    is_comment = stripped.startswith(("//", "#", "/*", "*")) or in_block_comment
+                    if not is_comment and "re.compile(" not in line:
+                        pm = LARAVEL_PREFIX_RE.search(line)
+                        if pm:
+                            prefix_stack.append((pm.group(1).strip("/"), brace_depth))
+                        active_prefix = "/".join(p for p, _ in prefix_stack if p)
+                        if not active_prefix and fastapi_prefix and "@router." in line:
+                            active_prefix = fastapi_prefix
+                        for pat in ROUTE_PATTERNS:
+                            matched_any = False
+                            for m in pat.finditer(line):
+                                verb = m.group("verb").upper()
+                                raw_path = m.group("path")
+                                if raw_path.startswith(("http://", "https://")):
+                                    continue
+                                combined = (
+                                    f"/{active_prefix}/{raw_path.lstrip('/')}"
+                                    if active_prefix and not raw_path.startswith(("/" + active_prefix,))
+                                    else raw_path
+                                )
+                                routes.append({
+                                    "verb": verb,
+                                    "path": raw_path,
+                                    "norm_path": normalize_path(combined),
+                                    "file": f_rel,
+                                    "line": i,
+                                    "snippet": stripped[:140],
+                                })
+                                matched_any = True
+                            if matched_any:
+                                break
+                    delta, in_block_comment = _brace_delta(line, in_block_comment)
+                    brace_depth += delta
+                    while prefix_stack and brace_depth <= prefix_stack[-1][1]:
+                        prefix_stack.pop()
 
             for i, line in enumerate(lines, start=1):
                 if "re.compile(" in line:
                     continue
-                for pat in MODEL_PATTERNS:
-                    m = pat.search(line)
-                    if m:
-                        models.append({
-                            "name": m.group(1),
+                stripped = line.strip()
+                if stripped.startswith(("//", "#", "/*", "*")):
+                    if not STUB_HINT_RE.search(line):
+                        continue
+                else:
+                    for pat in MODEL_PATTERNS:
+                        m = pat.search(line)
+                        if m:
+                            models.append({
+                                "name": m.group(1),
+                                "file": f_rel,
+                                "line": i,
+                            })
+                    for pat in EVENT_DISPATCH_PATTERNS:
+                        m = pat.search(line)
+                        if m:
+                            sym = m.group(1)
+                            if sym.endswith("Job"):
+                                continue
+                            dispatches.append({
+                                "symbol": sym,
+                                "file": f_rel,
+                                "line": i,
+                            })
+                    for pat in EVENT_LISTENER_PATTERNS:
+                        m = pat.search(line)
+                        if m and m.groups():
+                            listeners.add(m.group(1))
+                if STUB_HINT_RE.search(line):
+                    stubs_total += 1
+                    if len(stubs) < 100:
+                        stubs.append({
                             "file": f_rel,
                             "line": i,
+                            "snippet": stripped[:140],
                         })
-                for pat in EVENT_DISPATCH_PATTERNS:
-                    m = pat.search(line)
-                    if m:
-                        dispatches.append({
-                            "symbol": m.group(1),
-                            "file": f_rel,
-                            "line": i,
-                        })
-                for pat in EVENT_LISTENER_PATTERNS:
-                    m = pat.search(line)
-                    if m and m.groups():
-                        listeners.add(m.group(1))
-                if STUB_HINT_RE.search(line) and len(stubs) < 100:
-                    stubs.append({
-                        "file": f_rel,
-                        "line": i,
-                        "snippet": line.strip()[:140],
-                    })
 
-            # Multi-line empty catch block detection
-            for m in EMPTY_CATCH_RE.finditer(text):
-                line_no = text.count("\n", 0, m.start()) + 1
+            # Multi-line empty catch block detection (strip /* ... */ block comments while preserving line numbers)
+            catch_scan_text = text if ext == ".py" else BLOCK_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+            for m in EMPTY_CATCH_RE.finditer(catch_scan_text):
+                line_no = catch_scan_text.count("\n", 0, m.start()) + 1
                 line_text = lines[line_no - 1] if 0 < line_no <= len(lines) else ""
                 if "re.compile(" in line_text:
                     continue
+                empty_catches_total += 1
                 if len(empty_catches) < 100:
                     empty_catches.append({
                         "file": f_rel,
@@ -334,14 +426,16 @@ def scan_repo(root: Path, excludes: set[str] | None = None) -> dict[str, Any]:
             "models_or_tables": len(models),
             "event_dispatches": len(dispatches),
             "orphan_event_candidates": len(orphan_events),
-            "stub_or_unimplemented_hints": len(stubs),
-            "empty_catch_blocks": len(empty_catches),
+            "stub_or_unimplemented_hints": stubs_total,
+            "empty_catch_blocks": empty_catches_total,
             "skipped_oversized_files": skipped_oversized,
             "truncated": {
                 "routes": max(0, len(routes) - 1500),
                 "models": max(0, len(models) - 500),
                 "duplicate_routes": max(0, len(duplicate_routes) - 100),
                 "orphan_event_candidates": max(0, len(orphan_events) - 100),
+                "stubs": max(0, stubs_total - 100),
+                "empty_catches": max(0, empty_catches_total - 100),
             },
         },
         "stacks": stacks,

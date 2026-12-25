@@ -61,18 +61,36 @@ def main() -> int:
                 stale += 1
                 continue
             src_ok = True
+            expected_rels: set[str] = set()
             for p in sorted(f for f in skill_dir.rglob("*") if f.is_file() and "__pycache__" not in f.parts):
                 rel = p.relative_to(skill_dir)
+                expected_rels.add(rel.as_posix())
                 target_file = dst / rel
                 if not target_file.exists() or target_file.read_bytes() != p.read_bytes():
                     src_ok = False
                     break
             if src_ok:
                 for shared_file in shared_files:
+                    expected_rels.add(f"references/{shared_file.name}")
                     target_ref = dst / "references" / shared_file.name
                     if not target_ref.exists() or target_ref.read_bytes() != shared_file.read_bytes():
                         src_ok = False
                         break
+            if src_ok and skill_dir.name == "drift-guard":
+                hook_src = shared_dir / "hooks" / "pre-commit.sh"
+                if hook_src.is_file():
+                    expected_rels.add("hooks/pre-commit.sh")
+                    target_hook = dst / "hooks" / "pre-commit.sh"
+                    if not target_hook.exists() or target_hook.read_bytes() != hook_src.read_bytes():
+                        src_ok = False
+            if src_ok:
+                actual_rels = {
+                    f.relative_to(dst).as_posix()
+                    for f in dst.rglob("*")
+                    if f.is_file() and "__pycache__" not in f.parts
+                }
+                if actual_rels != expected_rels:
+                    src_ok = False
             if src_ok:
                 print(f"[up-to-date] {skill_dir.name} ({_tree_hash(dst)})")
             else:
@@ -94,6 +112,12 @@ def main() -> int:
         refs_dir.mkdir(exist_ok=True)
         for shared_file in shared_files:
             shutil.copy2(shared_file, refs_dir / shared_file.name)
+        if skill_dir.name == "drift-guard":
+            hook_src = shared_dir / "hooks" / "pre-commit.sh"
+            if hook_src.is_file():
+                hooks_dir = dst / "hooks"
+                hooks_dir.mkdir(exist_ok=True)
+                shutil.copy2(hook_src, hooks_dir / "pre-commit.sh")
         installed.append(skill_dir.name)
         print(f"[ok] installed {skill_dir.name} -> {dst}")
 

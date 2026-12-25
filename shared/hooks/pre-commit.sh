@@ -4,12 +4,27 @@
 
 set -eu
 
-DRIFTKIT_DIR="${DRIFTKIT_DIR:-$HOME/.gemini/config/skills/drift-guard}"
-GUARD_SCRIPT="$DRIFTKIT_DIR/scripts/preflight_guard.py"
+GUARD_SCRIPT=""
+if [ -n "${DRIFTKIT_DIR:-}" ] && [ -f "$DRIFTKIT_DIR/scripts/preflight_guard.py" ]; then
+  GUARD_SCRIPT="$DRIFTKIT_DIR/scripts/preflight_guard.py"
+else
+  for candidate in \
+    ".agents/skills/drift-guard/scripts/preflight_guard.py" \
+    "$HOME/.gemini/config/skills/drift-guard/scripts/preflight_guard.py" \
+    "$HOME/.claude/skills/drift-guard/scripts/preflight_guard.py"; do
+    if [ -f "$candidate" ]; then
+      GUARD_SCRIPT="$candidate"
+      break
+    fi
+  done
+fi
 
-if [ ! -f "$GUARD_SCRIPT" ]; then
-  echo "[drift-guard hook] scanner not found at $GUARD_SCRIPT (skipping; set DRIFTKIT_DIR)" >&2
-  exit 0
+if [ -z "$GUARD_SCRIPT" ]; then
+  echo "[drift-guard hook] ERROR: preflight_guard.py not found (set DRIFTKIT_DIR or DRIFTKIT_ALLOW_MISSING=1 to bypass)" >&2
+  if [ "${DRIFTKIT_ALLOW_MISSING:-0}" = "1" ]; then
+    exit 0
+  fi
+  exit 1
 fi
 
 PYTHON_BIN="python3"
