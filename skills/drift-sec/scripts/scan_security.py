@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import json
 import os
 import re
@@ -377,12 +378,80 @@ def scan_repo(repo: Path, excludes: set[str] | None = None) -> dict[str, Any]:
     }
 
 
+def _finding_fingerprint(item: dict[str, Any]) -> str:
+    raw = f"{item.get('rule', '')}|{item.get('file', '')}|{item.get('snippet', '')}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _load_baseline(path: Path) -> set[str]:
+    if not path.is_file():
+        return set()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"Invalid baseline file {path}: {exc}")
+    fps = data.get("fingerprints", []) if isinstance(data, dict) else []
+    return {str(x) for x in fps}
+
+
+def _save_baseline(findings: list[dict[str, Any]], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fps = sorted({_finding_fingerprint(f) for f in findings})
+    path.write_text(json.dumps({"schema": "driftkit.baseline.v1", "count": len(fps), "fingerprints": fps}, indent=2), encoding="utf-8")
+
+
+def _to_sarif(report: dict[str, Any]) -> dict[str, Any]:
+    level_map = {"CRITICAL": "error", "HIGH": "error", "MEDIUM": "warning", "LOW": "note"}
+    rules_by_id: dict[str, dict[str, Any]] = {}
+    results: list[dict[str, Any]] = []
+    for item in report.get("findings", []):
+        rule_id = str(item.get("rule", "SEC-UNKNOWN"))
+        desc = str(item.get("description", rule_id))
+        level = level_map.get(str(item.get("severity", "MEDIUM")).upper(), "warning")
+        if rule_id not in rules_by_id:
+            rules_by_id[rule_id] = {
+                "id": rule_id,
+                "shortDescription": {"text": desc},
+                "defaultConfiguration": {"level": level},
+            }
+        results.append({
+            "ruleId": rule_id,
+            "level": level,
+            "message": {"text": f"{desc}: {item.get('snippet', '')}"},
+            "partialFingerprints": {"primaryLocationLineHash": item.get("fingerprint", _finding_fingerprint(item))},
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": {"uri": str(item.get("file", ""))},
+                    "region": {"startLine": max(1, int(item.get("line", 1)))},
+                }
+            }],
+        })
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "driftkit-sec",
+                    "informationUri": "https://github.com/rajamsaddqiue/driftkit",
+                    "rules": list(rules_by_id.values()),
+                }
+            },
+            "results": results,
+        }],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run secret-redacting static security sweep.")
     parser.add_argument("repo", nargs="?", default=".", help="Repository root path")
     parser.add_argument("--exclude", action="append", default=[], help="Directory name to exclude (repeatable)")
     parser.add_argument("--fail-on", choices=("none", "critical", "high", "medium", "low"), default="none", help="Exit 2 when findings at or above this severity exist")
-    parser.add_argument("--out", default="_audit/sec-index.json", help="Output JSON path")
+    parser.add_argument("--baseline", default="", help="Baseline JSON path to suppress known existing findings")
+    parser.add_argument("--save-baseline", default="", help="Save current findings as a baseline JSON and exit 0")
+    parser.add_argument("--format", choices=("json", "sarif"), default="json", help="Primary output format")
+    parser.add_argument("--sarif-out", default="", help="Optional extra SARIF 2.1.0 output path")
+    parser.add_argument("--out", default="_audit/sec-index.json", help="Output path")
     args = parser.parse_args()
 
     repo = Path(args.repo).resolve()
@@ -390,14 +459,53 @@ def main() -> int:
         raise SystemExit(f"Repository path not found: {repo}")
 
     report = scan_repo(repo, excludes=set(args.exclude))
+    for item in report["findings"]:
+        item["fingerprint"] = _finding_fingerprint(item)
+
+    if args.save_baseline:
+        b_path = Path(args.save_baseline)
+        if not b_path.is_absolute():
+            b_path = repo / b_path
+        _save_baseline(report["findings"], b_path)
+        print(f"[drift-sec] saved baseline ({len(report['findings'])} finding(s)) -> {b_path}")
+        return 0
+
+    baseline_suppressed = 0
+    if args.baseline:
+        b_path = Path(args.baseline)
+        if not b_path.is_absolute():
+            b_path = repo / b_path
+        known = _load_baseline(b_path)
+        if known:
+            kept = [x for x in report["findings"] if x["fingerprint"] not in known]
+            baseline_suppressed = len(report["findings"]) - len(kept)
+            report["findings"] = kept
+            new_sev: Counter[str] = Counter(x["severity"] for x in kept)
+            new_rules: Counter[str] = Counter(x["rule"] for x in kept)
+            report["summary"]["findings_total"] = len(kept)
+            report["summary"]["findings_returned"] = len(kept)
+            report["summary"]["by_severity"] = dict(new_sev)
+            report["summary"]["by_rule"] = dict(new_rules.most_common())
+    report["summary"]["baseline_suppressed_count"] = baseline_suppressed
+
     out_path = Path(args.out)
     if not out_path.is_absolute():
         out_path = repo / out_path
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    primary_payload = _to_sarif(report) if args.format == "sarif" else report
+    out_path.write_text(json.dumps(primary_payload, indent=2), encoding="utf-8")
+
+    if args.sarif_out:
+        sarif_path = Path(args.sarif_out)
+        if not sarif_path.is_absolute():
+            sarif_path = repo / sarif_path
+        sarif_path.parent.mkdir(parents=True, exist_ok=True)
+        sarif_path.write_text(json.dumps(_to_sarif(report), indent=2), encoding="utf-8")
 
     s = report["summary"]
     print(f"[drift-sec] scanned {s['files_scanned']} files in {repo}")
+    if args.baseline:
+        print(f"  baseline_suppressed={baseline_suppressed}")
     print(f"  findings={s['findings_total']} by_severity={s['by_severity']}")
     print(f"  wrote: {out_path}")
     if args.fail_on != "none":

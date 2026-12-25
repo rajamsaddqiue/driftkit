@@ -167,12 +167,13 @@ def _unquote_git_path(raw: str) -> str:
     return s
 
 
-def get_changed_files(repo: Path, staged_only: bool = False) -> list[Path] | None:
-    cmd = (
-        ["git", "-c", "core.quotepath=false", "diff", "--cached", "--name-only", "--diff-filter=ACM"]
-        if staged_only
-        else ["git", "-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=all"]
-    )
+def get_changed_files(repo: Path, staged_only: bool = False, base_ref: str | None = None) -> list[Path] | None:
+    if base_ref:
+        cmd = ["git", "-c", "core.quotepath=false", "diff", "--name-only", "--diff-filter=ACM", f"{base_ref}...HEAD"]
+    elif staged_only:
+        cmd = ["git", "-c", "core.quotepath=false", "diff", "--cached", "--name-only", "--diff-filter=ACM"]
+    else:
+        cmd = ["git", "-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=all"]
     try:
         proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, check=True)
     except (OSError, subprocess.CalledProcessError):
@@ -182,7 +183,7 @@ def get_changed_files(repo: Path, staged_only: bool = False) -> list[Path] | Non
     for raw_line in proc.stdout.splitlines():
         if not raw_line.strip():
             continue
-        if staged_only:
+        if staged_only or base_ref:
             rel_path = raw_line.strip()
         else:
             if len(raw_line) < 4:
@@ -196,10 +197,12 @@ def get_changed_files(repo: Path, staged_only: bool = False) -> list[Path] | Non
     return files
 
 
-def iter_files(repo: Path, changed_only: bool, staged_only: bool = False) -> tuple[list[Path], str, str | None]:
-    if staged_only or changed_only:
-        changed = get_changed_files(repo, staged_only=staged_only)
+def iter_files(repo: Path, changed_only: bool, staged_only: bool = False, base_ref: str | None = None) -> tuple[list[Path], str, str | None]:
+    if base_ref or staged_only or changed_only:
+        changed = get_changed_files(repo, staged_only=staged_only, base_ref=base_ref)
         if changed is not None:
+            if base_ref:
+                return changed, f"git_base:{base_ref}", None
             return changed, ("git_staged" if staged_only else "git_changed"), None
         note = "git command failed or not a git repository; fell back to full_repo scan"
     else:
@@ -397,8 +400,8 @@ def _run_external_analyzers(repo: Path, tools: list[str]) -> list[dict[str, Any]
     return results
 
 
-def scan_repo(repo: Path, changed_only: bool = False, staged_only: bool = False, excludes: set[str] | None = None, run_analyzers: bool = False) -> dict[str, Any]:
-    files, mode, mode_note = iter_files(repo, changed_only, staged_only=staged_only)
+def scan_repo(repo: Path, changed_only: bool = False, staged_only: bool = False, base_ref: str | None = None, excludes: set[str] | None = None, run_analyzers: bool = False) -> dict[str, Any]:
+    files, mode, mode_note = iter_files(repo, changed_only, staged_only=staged_only, base_ref=base_ref)
     extra_excludes = excludes or set()
     findings: list[dict[str, Any]] = []
     sev_counts: Counter[str] = Counter()
@@ -663,6 +666,7 @@ def main() -> int:
     parser.add_argument("--config", default="", help="Optional path to .driftkit.json config")
     parser.add_argument("--changed", action="store_true", help="Scan only git-changed/untracked files")
     parser.add_argument("--staged", action="store_true", help="Scan only git-staged files (ideal for pre-commit hooks)")
+    parser.add_argument("--base", default="", help="Scan only files changed between <base>...HEAD (ideal for CI pull requests)")
     parser.add_argument("--run-analyzers", action="store_true", help="Execute locally installed real analyzers (ruff, mypy, tsc, eslint, phpstan, flutter, gitleaks, semgrep)")
     parser.add_argument("--exclude", action="append", default=[], help="Directory name to exclude (repeatable)")
     parser.add_argument("--baseline", default="", help="Baseline JSON path to suppress known existing findings")
@@ -686,6 +690,7 @@ def main() -> int:
         repo,
         changed_only=args.changed,
         staged_only=args.staged,
+        base_ref=args.base or None,
         excludes=cfg_excludes | set(args.exclude),
         run_analyzers=args.run_analyzers,
     )

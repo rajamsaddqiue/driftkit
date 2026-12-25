@@ -5,7 +5,7 @@
 
 Lightweight, zero-dependency AI agent skills paired with static triage scanners for building and auditing codebases across five layers.
 
-> **Note:** This repository is unrelated to the Java `driftkit-ai/driftkit-framework` project. It is an early-stage static triage toolkit (`v0.2.0`) — see [Known Limits & Boundaries](#known-limits--boundaries) for what it does and does not prove.
+> **Note:** This repository is unrelated to the Java `driftkit-ai/driftkit-framework` project. It is an early-stage static triage toolkit (`v0.3.0`) — see [Known Limits & Boundaries](#known-limits--boundaries) for what it does and does not prove.
 
 | Skill | Focus | Deterministic Scanner |
 | :--- | :--- | :--- |
@@ -45,7 +45,18 @@ Use `--force` to overwrite previously installed skill folders (re-run `install.p
 Run all five scanners at once with the unified runner (zero dependencies):
 
 ```bash
+python driftkit.py init /path/to/repo --install-hook
 python driftkit.py /path/to/repo --no-fail --sarif
+python driftkit.py /path/to/repo --only guard --base origin/main --sarif
+```
+
+Or use the reusable GitHub Action in any repo:
+
+```yaml
+- uses: rajamsaddqiue/driftkit@v0.3.0
+  with:
+    base: origin/main
+    sarif: "true"
 ```
 
 Or run any single scanner directly:
@@ -89,9 +100,9 @@ Always add `_audit/` to your target repository's `.gitignore` before committing.
 
 | Area | Supported Today | Not Guaranteed / Not Yet Supported |
 | :--- | :--- | :--- |
-| **`drift-sync` clients** | REST backend ↔ Flutter (`pubspec.yaml`), React / Next.js / Vue / Svelte / Angular / React Native (`package.json`), basic Kotlin Retrofit / Swift `URL(string: ".../api/...")`, OpenAPI/Swagger JSON diffs, and GraphQL `type Query`/`Mutation` vs. `*.graphql` client ops (`--client <dir>` optional) | tRPC, gRPC, dynamic GraphQL codegen, and complex runtime middleware can hide routes |
-| **`drift-sec` security** | Static regex/AST triage for common secret patterns, dangerous calls, and rough auth/IDOR/mass-assignment leads, with pattern-based redaction | Does **not** prove the absence of IDOR, authz bypasses, logic flaws, or race conditions; pair with `gitleaks`, `semgrep`, and integration tests |
-| **`drift-guard` gate** | Exits `2` when `gate=BLOCKED`; `--no-fail` for audit-only runs; `--baseline`/`--save-baseline` for legacy repos; `--format sarif` / `--sarif-out` for Code Scanning; `.driftkit.json` config; Python `ast.parse` checks + regex triage + opt-in `--run-analyzers` | External analyzer hooks only run tools already installed locally; copy `shared/hooks/pre-commit.sh` into `.git/hooks/pre-commit` to enforce outside LLM context |
+| **`drift-sync` clients** | REST backend ↔ Flutter (`pubspec.yaml`), React / Next.js / Vue / Svelte / Angular / React Native (`package.json`), basic Kotlin Retrofit / Swift `URL(string: ".../api/...")`, OpenAPI/Swagger JSON diffs, GraphQL `type Query`/`Mutation` vs. `*.graphql` client ops, starter gRPC `.proto` inventory, and starter tRPC procedure diff (`--client <dir>` optional) | Dynamic GraphQL/tRPC codegen and complex runtime middleware can still hide routes |
+| **`drift-sec` security** | Static regex/AST triage with pattern-based redaction, `--baseline`/`--save-baseline`, and `--format sarif` / `--sarif-out` | Does **not** prove the absence of IDOR, authz bypasses, logic flaws, or race conditions; pair with `gitleaks`, `semgrep`, and integration tests |
+| **`drift-guard` gate** | Exits `2` when `gate=BLOCKED`; `--no-fail`, `--changed`, `--staged`, `--base <ref>` PR diff mode, `--baseline`/`--save-baseline`, `--format sarif` / `--sarif-out`, `.driftkit.json` config, Python `ast.parse` checks, and opt-in `--run-analyzers` | External analyzer hooks only run tools already installed locally; copy `shared/hooks/pre-commit.sh` into `.git/hooks/pre-commit` to enforce outside LLM context |
 | **File limits** | Tracks `skipped_oversized_files` (>512 KB), `skipped_gitignored_env`, and truncation counts in JSON `summary` | Files >512 KB and runtime-only code paths are not deeply analyzed |
 | **Inline ignore** | Append `driftkit:ignore` on a line to suppress non-secret code hits in `drift-guard` | Never suppresses secret/private-key rules |
 

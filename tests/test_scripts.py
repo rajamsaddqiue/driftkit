@@ -459,6 +459,111 @@ class DriftkitScriptTests(unittest.TestCase):
         self.assertTrue((self.repo / "_audit" / "guard-index.json").exists())
         self.assertTrue((self.repo / "_audit" / "guard-index.sarif").exists())
 
+    def test_guard_base_ref_pr_diff_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            subprocess.check_call(["git", "init", "-b", "main"], cwd=r, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.check_call(["git", "config", "user.email", "test@example.com"], cwd=r)
+            subprocess.check_call(["git", "config", "user.name", "Test"], cwd=r)
+            (r / "old_bad.py").write_text("try:\n    x()\nexcept Exception:\n    pass\n", encoding="utf-8")
+            subprocess.check_call(["git", "add", "."], cwd=r)
+            subprocess.check_call(["git", "commit", "-m", "base"], cwd=r, stdout=subprocess.DEVNULL)
+            subprocess.check_call(["git", "checkout", "-b", "pr-branch"], cwd=r, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            (r / "clean.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            subprocess.check_call(["git", "add", "."], cwd=r)
+            subprocess.check_call(["git", "commit", "-m", "pr"], cwd=r, stdout=subprocess.DEVNULL)
+            data, rc = run_script(SCRIPTS["guard"], r, "guard-base.json", expected_rc=(0,), extra_args=["--base", "main"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(data["mode"], "git_base:main")
+            self.assertEqual(data["summary"]["files_scanned"], 1)
+            self.assertEqual(data["summary"]["gate"], "PASS")
+
+    def test_sec_baseline_and_sarif(self) -> None:
+        baseline = self.repo / ".sec-baseline.json"
+        save_proc = subprocess.run(
+            [sys.executable, str(SCRIPTS["sec"]), str(self.repo), "--save-baseline", str(baseline)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(save_proc.returncode, 0, save_proc.stdout + save_proc.stderr)
+        sarif_out = self.repo / "_audit" / "sec.sarif"
+        data, rc = run_script(
+            SCRIPTS["sec"],
+            self.repo,
+            "sec-base.json",
+            expected_rc=(0,),
+            extra_args=["--baseline", str(baseline), "--fail-on", "high", "--sarif-out", str(sarif_out)],
+        )
+        self.assertEqual(rc, 0)
+        self.assertGreater(data["summary"]["baseline_suppressed_count"], 0)
+        self.assertEqual(data["summary"]["findings_total"], 0)
+        sarif = json.loads(sarif_out.read_text(encoding="utf-8"))
+        self.assertEqual(sarif["version"], "2.1.0")
+        self.assertEqual(sarif["runs"][0]["tool"]["driver"]["name"], "driftkit-sec")
+
+    def test_ux_baseline_and_sarif(self) -> None:
+        baseline = self.repo / ".ux-baseline.json"
+        save_proc = subprocess.run(
+            [sys.executable, str(SCRIPTS["ux"]), str(self.repo), "--save-baseline", str(baseline)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(save_proc.returncode, 0, save_proc.stdout + save_proc.stderr)
+        sarif_out = self.repo / "_audit" / "ux.sarif"
+        data, rc = run_script(
+            SCRIPTS["ux"],
+            self.repo,
+            "ux-base.json",
+            expected_rc=(0,),
+            extra_args=["--baseline", str(baseline), "--sarif-out", str(sarif_out)],
+        )
+        self.assertEqual(rc, 0)
+        self.assertGreater(data["summary"]["baseline_suppressed_count"], 0)
+        sarif = json.loads(sarif_out.read_text(encoding="utf-8"))
+        self.assertEqual(sarif["version"], "2.1.0")
+        self.assertEqual(sarif["runs"][0]["tool"]["driver"]["name"], "driftkit-ux")
+
+    def test_driftkit_init_creates_config_and_gitignore(self) -> None:
+        runner = ROOT / "driftkit.py"
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            proc = subprocess.run([sys.executable, str(runner), "init", str(r)], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertTrue((r / ".driftkit.json").is_file())
+            self.assertIn("_audit/", (r / ".gitignore").read_text(encoding="utf-8"))
+
+    def test_sync_grpc_and_trpc_starters(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            (r / "proto").mkdir()
+            (r / "proto" / "orders.proto").write_text(
+                "syntax = \"proto3\";\nservice OrderService {\n  rpc GetOrder (Req) returns (Res);\n  rpc CancelOrder (Req) returns (Res);\n}\n",
+                encoding="utf-8",
+            )
+            (r / "backend").mkdir()
+            (r / "backend" / "package.json").write_text('{"name":"api"}', encoding="utf-8")
+            (r / "backend" / "router.ts").write_text(
+                "const r = { listOrders: publicProcedure.query(() => []), unusedProc: protectedProcedure.mutation(() => {}) };\n",
+                encoding="utf-8",
+            )
+            (r / "web").mkdir()
+            (r / "web" / "page.tsx").write_text(
+                "trpc.order.listOrders.useQuery();\ntrpc.order.ghostCall.useMutation();\n",
+                encoding="utf-8",
+            )
+            data, _ = run_script(SCRIPTS["sync"], r, "sync-rpc.json")
+            grpc = data["grpc_inventory"]
+            self.assertIsNotNone(grpc)
+            self.assertEqual(grpc["service_count"], 1)
+            self.assertEqual(grpc["rpc_count"], 2)
+            trpc = data["trpc_diff"]
+            self.assertIsNotNone(trpc)
+            self.assertIn("listOrders", trpc["matched"])
+            self.assertIn("ghostCall", trpc["client_only"])
+            self.assertIn("unusedProc", trpc["server_only"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,60 @@
+name: "driftkit static triage"
+description: "Run zero-dependency driftkit static triage scanners and emit JSON/SARIF reports."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  path:
+    description: "Target repository path to scan"
+    required: false
+    default: "."
+  only:
+    description: "Comma-separated subset of scanners (core,sync,sec,ux,guard). Empty runs all."
+    required: false
+    default: ""
+  base:
+    description: "Optional git base ref for PR diff mode in drift-guard (e.g. origin/main)"
+    required: false
+    default: ""
+  no-fail:
+    description: "Set to 'true' for audit-only runs (exit 0 even when blocked)"
+    required: false
+    default: "false"
+  sarif:
+    description: "Set to 'true' to also emit SARIF 2.1.0 files under out-dir"
+    required: false
+    default: "true"
+  out-dir:
+    description: "Output directory for JSON/SARIF reports"
+    required: false
+    default: "_audit"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Run driftkit
+      shell: bash
+      run: |
+        ARGS=("${{ inputs.path }}" "--out-dir" "${{ inputs.out-dir }}")
+        if [ -n "${{ inputs.only }}" ]; then
+          IFS=',' read -ra PARTS <<< "${{ inputs.only }}"
+          for p in "${PARTS[@]}"; do
+            ARGS+=("--only" "$p")
+          done
+        fi
+        if [ -n "${{ inputs.base }}" ]; then
+          ARGS+=("--base" "${{ inputs.base }}")
+        fi
+        if [ "${{ inputs.no-fail }}" = "true" ]; then
+          ARGS+=("--no-fail")
+        fi
+        if [ "${{ inputs.sarif }}" = "true" ]; then
+          ARGS+=("--sarif")
+        fi
+        python3 "${{ github.action_path }}/driftkit.py" "${ARGS[@]}"

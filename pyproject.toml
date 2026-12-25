@@ -1,6 +1,6 @@
 [project]
 name = "driftkit-skills"
-version = "0.2.0"
+version = "0.3.0"
 description = "Zero-dependency AI agent skills and static triage scanners for codebases."
 readme = "README.md"
 license = { file = "LICENSE" }

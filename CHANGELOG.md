@@ -4,6 +4,16 @@ All notable changes to `driftkit` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-25
+
+### Added
+- **PR diff mode (`--base <ref>`)**: Added to `drift-guard` (and forwarded from `driftkit.py`) so CI pull requests scan only files changed between `<ref>...HEAD`.
+- **Baseline & SARIF 2.1.0 parity**: Added `--baseline`, `--save-baseline`, `--format json|sarif`, and `--sarif-out` to both `drift-sec` and `drift-ux` (matching `drift-guard`).
+- **One-command onboarding (`python driftkit.py init`)**: Creates `.driftkit.json`, adds `_audit/` to `.gitignore`, and optionally installs `.git/hooks/pre-commit` with `--install-hook`.
+- **Reusable GitHub Action (`action.yml`)**: Composite action allowing external repos to run `uses: rajamsaddqiue/driftkit@v0.3.0` with JSON/SARIF output.
+- **gRPC & tRPC starters in `drift-sync`**: Added `.proto` `service`/`rpc` inventory (`grpc_inventory`) and tRPC procedure definition vs. client call diffing (`trpc_diff`).
+- **Expanded test suite**: Grew from 13 to 18 tests covering PR `--base` diffing, `drift-sec`/`drift-ux` baseline & SARIF, `driftkit init`, and gRPC/tRPC starters.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added

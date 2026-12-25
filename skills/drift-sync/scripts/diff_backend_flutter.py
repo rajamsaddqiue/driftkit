@@ -86,6 +86,10 @@ SWIFT_URL_RE = re.compile(
 GRAPHQL_TYPE_RE = re.compile(r"\b(?:extend\s+)?type\s+(Query|Mutation)\s*\{([^}]*)\}", re.DOTALL)
 GRAPHQL_FIELD_RE = re.compile(r"^\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\([^)]*\))?\s*:", re.MULTILINE)
 GRAPHQL_CLIENT_OP_RE = re.compile(r"\b(query|mutation)\b(?:\s+[A-Za-z_][A-Za-z0-9_]*)?(?:\s*\([^)]*\))?\s*\{\s*([a-zA-Z_][a-zA-Z0-9_]*)", re.DOTALL)
+GRPC_SERVICE_RE = re.compile(r"\bservice\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^}]*)\}", re.DOTALL)
+GRPC_RPC_RE = re.compile(r"\brpc\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", re.MULTILINE)
+TRPC_DEF_RE = re.compile(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*(?:publicProcedure|protectedProcedure|privateProcedure|procedure)\b[^;{]*?\.(query|mutation)\s*\(")
+TRPC_CALL_RE = re.compile(r"\btrpc\.([a-zA-Z0-9_.]+)\.(?:useQuery|useMutation|query|mutate)\s*\(")
 
 LARAVEL_PREFIX_RE = re.compile(r"Route::prefix\s*\(\s*['\"]([^'\"]+)['\"]", re.IGNORECASE)
 FLUTTER_FROMJSON_KEY_RE = re.compile(r"\b(?:json|map|data)\s*\??\s*\[\s*['\"]([a-zA-Z0-9_]+)['\"]\s*\]")
@@ -645,6 +649,54 @@ def scan_graphql(repo: Path, excludes: set[str] | None = None) -> dict[str, Any]
     }
 
 
+def scan_grpc_proto(repo: Path, excludes: set[str] | None = None) -> dict[str, Any] | None:
+    """Starter gRPC .proto service/rpc inventory."""
+    services: dict[str, list[str]] = {}
+    proto_files = 0
+    for fpath in walk_files(repo, {".proto"}, excludes=excludes):
+        text, was_oversized = read_text_safe(fpath)
+        if was_oversized or not text:
+            continue
+        proto_files += 1
+        for sm in GRPC_SERVICE_RE.finditer(text):
+            svc = sm.group(1)
+            rpcs = sorted({rm.group(1) for rm in GRPC_RPC_RE.finditer(sm.group(2))})
+            services[svc] = rpcs
+    if not proto_files:
+        return None
+    return {
+        "proto_files": proto_files,
+        "service_count": len(services),
+        "rpc_count": sum(len(v) for v in services.values()),
+        "services": services,
+    }
+
+
+def scan_trpc(repo: Path, excludes: set[str] | None = None) -> dict[str, Any] | None:
+    """Starter tRPC procedure definition vs. client call diff."""
+    defined: set[str] = set()
+    called: set[str] = set()
+    for fpath in walk_files(repo, {".ts", ".tsx", ".js", ".jsx"}, excludes=excludes):
+        text, was_oversized = read_text_safe(fpath)
+        if was_oversized or not text:
+            continue
+        for m in TRPC_DEF_RE.finditer(text):
+            defined.add(m.group(1))
+        for m in TRPC_CALL_RE.finditer(text):
+            # Compare leaf procedure name (e.g. trpc.order.list.useQuery -> list)
+            leaf = m.group(1).split(".")[-1]
+            called.add(leaf)
+    if not defined and not called:
+        return None
+    return {
+        "defined_count": len(defined),
+        "called_count": len(called),
+        "matched": sorted(defined & called)[:150],
+        "client_only": sorted(called - defined)[:150],
+        "server_only": sorted(defined - called)[:150],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Compare Backend API routes against Flutter API calls and RBAC.")
     parser.add_argument("repo", nargs="?", default=".", help="Repository root path")
@@ -688,6 +740,8 @@ def main() -> int:
     fl_data = scan_flutter(fl_root, repo, excludes=excludes) if fl_root and fl_root.is_dir() else {"calls": [], "role_tokens": [], "mock_hints": [], "mock_hints_total": 0, "fromjson_keys": {}, "fromjson_keys_count": 0, "skipped_oversized_files": 0}
     diff = diff_endpoints(be_data["endpoints"], fl_data["calls"])
     graphql_diff = scan_graphql(repo, excludes=excludes)
+    grpc_inventory = scan_grpc_proto(repo, excludes=excludes)
+    trpc_diff = scan_trpc(repo, excludes=excludes)
 
     schema_diff: dict[str, Any] | None = None
     if openapi_keys:
@@ -737,6 +791,8 @@ def main() -> int:
     }
     report["openapi_schema_diff"] = schema_diff
     report["graphql_diff"] = graphql_diff
+    report["grpc_inventory"] = grpc_inventory
+    report["trpc_diff"] = trpc_diff
     report["rbac"] = {
         "backend_tokens": be_data["role_tokens"],
         "flutter_tokens": fl_data["role_tokens"],
